@@ -1,6 +1,7 @@
 
 import * as vscode from 'vscode';
 import { CopilotTracker } from './tracker';
+import { buildCopilotHooksConfig } from './copilotHooks';
 import * as fs from 'fs';
 import * as path from 'path';
 import { execSync } from 'child_process';
@@ -299,7 +300,7 @@ function setupCopilotHooks(context: vscode.ExtensionContext): void {
         // be wrong or change after an nvm version switch.
         const handlerPathPosix = installedHandler.replace(/\\/g, '/');
         let defaultCommand: string;
-        let windowsCommand: string;
+        let powershellCommand: string;
 
         if (os.platform() !== 'win32') {
             // Create a wrapper script in the same hooks dir
@@ -355,47 +356,13 @@ function setupCopilotHooks(context: vscode.ExtensionContext): void {
             logger.appendLine(`[Setup] Wrote run-hook.sh wrapper: ${wrapperPath}`);
 
             defaultCommand = `"${wrapperPathPosix}"`;
-            windowsCommand = `node "${installedHandler}"`; // unused on non-Windows
+            powershellCommand = `node "${installedHandler}"`; // unused on non-Windows
         } else {
             defaultCommand = `node "${installedHandler.replace(/\\/g, '/')}"`;
-            windowsCommand = `node "${installedHandler}"`;
+            powershellCommand = `node "${installedHandler}"`;
         }
 
-        const hookConfig = {
-            version: 1,
-            hooks: {
-                SessionStart: [{
-                    type: 'command',
-                    command: defaultCommand,
-                    windows: windowsCommand,
-                    timeout: 10
-                }],
-                UserPromptSubmit: [{
-                    type: 'command',
-                    command: defaultCommand,
-                    windows: windowsCommand,
-                    timeout: 10
-                }],
-                SubagentStart: [{
-                    type: 'command',
-                    command: defaultCommand,
-                    windows: windowsCommand,
-                    timeout: 10
-                }],
-                SubagentStop: [{
-                    type: 'command',
-                    command: defaultCommand,
-                    windows: windowsCommand,
-                    timeout: 10
-                }],
-                Stop: [{
-                    type: 'command',
-                    command: defaultCommand,
-                    windows: windowsCommand,
-                    timeout: 15
-                }]
-            }
-        };
+        const hookConfig = buildCopilotHooksConfig(defaultCommand, powershellCommand);
 
         const configPath = path.join(copilotHooksDir, 'ai-commit-tracker.json');
 
@@ -407,9 +374,10 @@ function setupCopilotHooks(context: vscode.ExtensionContext): void {
         if (fs.existsSync(configPath)) {
             try {
                 const existingConfig = JSON.parse(fs.readFileSync(configPath, 'utf8')) as {
-                    hooks?: { Stop?: Array<{ windows?: string; command?: string }> };
+                    hooks?: { Stop?: Array<{ powershell?: string; windows?: string }> };
                 };
-                const existingCmd = existingConfig?.hooks?.Stop?.[0]?.windows ?? '';
+                const existingStopHook = existingConfig?.hooks?.Stop?.[0];
+                const existingCmd = existingStopHook?.powershell ?? existingStopHook?.windows ?? '';
                 const existingPathMatch = existingCmd.match(/"([^"]+hook-handler\.js)"/i);
                 if (existingPathMatch) {
                     const existingHandlerPath = existingPathMatch[1];
