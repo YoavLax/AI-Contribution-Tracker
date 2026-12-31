@@ -60,7 +60,7 @@ function cliEnv(
 /** Default hook + plugin paths for a given homeDir. */
 function defaultPaths(homeDir: string) {
     const hooksDir = path.join(homeDir, '.config', 'ai-contribution-tracker', 'git-hooks');
-    const hookFile = path.join(hooksDir, 'commit-msg');
+    const hookFile = path.join(hooksDir, 'prepare-commit-msg');
     const opencodeConfig = path.join(homeDir, '.config', 'opencode', 'opencode.json');
     return { hooksDir, hookFile, opencodeConfig };
 }
@@ -132,11 +132,11 @@ suite('CLI Installer — init', function () {
         );
     });
 
-    test('init appends snippet to an existing commit-msg hook', () => {
+    test('init appends snippet to an existing prepare-commit-msg hook', () => {
         // Pre-create a hook file with unrelated content at the core.hooksPath location
         const customHooksDir = path.join(homeDir, 'custom-hooks');
         fs.mkdirSync(customHooksDir, { recursive: true });
-        const existingHookPath = path.join(customHooksDir, 'commit-msg');
+        const existingHookPath = path.join(customHooksDir, 'prepare-commit-msg');
         const preExistingContent = '#!/bin/sh\necho "existing hook"\n';
         fs.writeFileSync(existingHookPath, preExistingContent);
 
@@ -388,12 +388,13 @@ suite('CLI Installer — command routing', function () {
 // ─── Suite: delegation block ──────────────────────────────────────────────────
 
 const PASSTHROUGH_HOOKS = [
-    'pre-commit', 'pre-push', 'prepare-commit-msg',
-    'post-commit', 'post-merge', 'pre-rebase',
+    'pre-commit', 'pre-push', 'commit-msg',
+    'post-commit', 'post-merge', 'pre-rebase', 'post-checkout',
 ];
+const POST_HOOKS = ['post-commit', 'post-merge', 'post-checkout'];
 const PASSTHROUGH_SENTINEL = '# ai-contribution-tracker-cli passthrough';
 const GIT_COMMON_LINE = '_GIT_COMMON="$(git rev-parse --git-common-dir)"';
-const LOCAL_HOOK_COMMIT_MSG = 'LOCAL_HOOK="$_GIT_COMMON/hooks/commit-msg"';
+const LOCAL_HOOK_PREPARE_COMMIT_MSG = 'LOCAL_HOOK="$_GIT_COMMON/hooks/prepare-commit-msg"';
 
 suite('CLI Installer — delegation block', function () {
     this.timeout(15000);
@@ -407,7 +408,7 @@ suite('CLI Installer — delegation block', function () {
     });
     teardown(() => cleanup());
 
-    test('init creates delegation block in new commit-msg hook', () => {
+    test('init creates delegation block in new prepare-commit-msg hook', () => {
         const env = cliEnv(homeDir, gitConfig);
         runCli(['init'], env);
 
@@ -415,7 +416,7 @@ suite('CLI Installer — delegation block', function () {
         const content = fs.readFileSync(hookFile, 'utf8');
 
         assert.ok(content.includes(GIT_COMMON_LINE), 'Hook should contain _GIT_COMMON resolution');
-        assert.ok(content.includes(LOCAL_HOOK_COMMIT_MSG), 'Hook should reference LOCAL_HOOK for commit-msg');
+        assert.ok(content.includes(LOCAL_HOOK_PREPARE_COMMIT_MSG), 'Hook should reference LOCAL_HOOK for prepare-commit-msg');
         // Delegation block must appear BEFORE the tracker HOOK_BEGIN marker
         const delegationIndex = content.indexOf(GIT_COMMON_LINE);
         const hookBeginIndex = content.indexOf(HOOK_BEGIN);
@@ -497,6 +498,20 @@ suite('CLI Installer — passthrough hooks', function () {
                 content.includes(`LOCAL_HOOK="$_GIT_COMMON/hooks/${hookName}"`),
                 `${hookName} should reference correct LOCAL_HOOK`
             );
+        }
+    });
+
+    test('init creates git-lfs aware post-* passthrough hooks', () => {
+        const env = cliEnv(homeDir, gitConfig);
+        runCli(['init'], env);
+
+        const { hooksDir } = defaultPaths(homeDir);
+        for (const hookName of POST_HOOKS) {
+            const hookPath = path.join(hooksDir, hookName);
+            const content = fs.readFileSync(hookPath, 'utf8');
+            assert.ok(content.includes('GITLFS='), `${hookName} should resolve git-lfs`);
+            assert.ok(content.includes(`$GITLFS" ${hookName}`), `${hookName} should run git-lfs step`);
+            assert.ok(!content.includes('git-lfs was not found on your path'), `${hookName} should not warn on missing git-lfs`);
         }
     });
 

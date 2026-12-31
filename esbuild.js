@@ -50,7 +50,7 @@ async function main() {
 		...sharedOptions,
 		entryPoints: ['src/hook-handler.ts'],
 		outfile: 'dist/hook-handler.js',
-		external: [],
+		external: ['bun:sqlite'],
 	});
 
 	// OpenCode plugin - ESM format (matches OpenCode plugin loader)

@@ -1,6 +1,20 @@
 # Change Log
 
 All notable changes to the "AI Contribution Tracker" extension will be documented in this file.
+## [2.6.0] - 2026-12-31
+
+### Fixed
+- **Every commit of an agent turn is marked**: when an agent commits several times on one prompt, later commits no longer end up unmarked.
+- **`git commit --no-verify` no longer skips the marker**: it is now added by `prepare-commit-msg`, which `--no-verify` does not disable. Previously the marker also moved to the next, unrelated commit.
+- **Linked worktrees and workspaces with several repositories**: commits are marked in whichever worktree or repository the agent's work is committed, including Claude Code worktrees.
+- **Rebase, fixup and amend**: `git rebase --autosquash` keeps the marker when AI work is folded into an unmarked commit, amending an unmarked commit adds it, and replayed commits never get a second one.
+- **Husky 9 repositories**: Husky's generated hooks always exit early, so the tracker never ran there. The bridge now runs first, and is restored when Husky regenerates its hooks.
+- **Claude Code sessions** are attributed from their own transcripts, so tokens are counted once across repositories and sub-agents are included. Input tokens now include cache reads, like for the other agents.
+- **Rejected commits** (failing `commit-msg` hook, abandoned editor) keep their marker for the next attempt.
+- **Trailers**: the marker goes above `Co-authored-by` and other trailers, so git and GitHub keep recognising them.
+- Repo-local `commit-msg` hooks such as commitlint no longer see the marker.
+- The repository's own `post-checkout`, `post-rewrite` and `pre-merge-commit` hooks run again.
+
 ## [2.5.0] - 2026-06-08
 
 ### Added

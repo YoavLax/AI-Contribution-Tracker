@@ -32,7 +32,9 @@ The extension uses global git hooks configured via `core.hooksPath`:
 - **Installation**: `setupGlobalGitHooks()` in [extension.ts](src/extension.ts) runs on first activation
 - **Hook Location**: `context.globalStorageUri.fsPath + '/hooks'`
 - **Configuration**: `git config --global core.hooksPath <hooks-directory>`
-- **commit-msg hook**: Appends AI markers to commits when tracking flags are present
+- **Hook sources**: [git-hook-templates.ts](../src/git-hook-templates.ts); marker logic in [commit-stamp.ts](../src/commit-stamp.ts)
+- **prepare-commit-msg hook**: Adds the AI marker (also with `--no-verify`)
+- **commit-msg hook**: Hides the marker from the repo's own hook, and adds it to messages written in an editor
 
 ## Detection Patterns
 
