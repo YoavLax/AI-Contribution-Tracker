@@ -125,9 +125,13 @@ function passthroughBody(hookName: string): string {
     return [PASSTHROUGH_SENTINEL, ...localHookLines(hookName), IF_LOCAL_HOOK, '    "$LOCAL_HOOK" "$@" || exit $?', 'fi'].join('\n');
 }
 
-/** The same body as written by versions up to 2.5.0. */
-function oldPassthroughBody(hookName: string): string {
-    return passthroughBody(hookName).replace('/*|[A-Za-z]:*)', '/*)');
+/** The same body as written by earlier versions: 2.5.0, and two early 2.4.0 builds. */
+function oldPassthroughBodies(hookName: string): string[] {
+    return [
+        passthroughBody(hookName).replace('/*|[A-Za-z]:*)', '/*)'),
+        ...['--git-dir', '--path-format=absolute --git-common-dir'].map((args) =>
+            [`LOCAL_HOOK="$(git rev-parse ${args})/hooks/${hookName}"`, IF_LOCAL_HOOK, '    "$LOCAL_HOOK" "$@" || exit $?', 'fi'].join('\n')),
+    ];
 }
 
 function cut(text: string, start: string, end: string): string {
@@ -153,7 +157,7 @@ export function prepareCommitMsgHook(existing: string | null, runnerPath: string
     text = cut(text, PREPARE_START, PREPARE_END);
     // Our block already hands over to the repo's own hook; doing it twice would run that hook twice.
     text = cut(text, '# >>> AI Contribution Tracker delegation >>>', '# <<< AI Contribution Tracker delegation <<<');
-    for (const body of [oldPassthroughBody('prepare-commit-msg'), passthroughBody('prepare-commit-msg')]) { text = text.replace(body, ''); }
+    for (const body of [...oldPassthroughBodies('prepare-commit-msg'), passthroughBody('prepare-commit-msg')]) { text = text.replace(body, ''); }
     return prepend(prepareBlock(runnerPath), text);
 }
 
@@ -161,7 +165,7 @@ export function prepareCommitMsgHook(existing: string | null, runnerPath: string
 export function passthroughHook(hookName: string, existing: string | null): string {
     return existing === null
         ? `#!/bin/sh\n${passthroughBody(hookName)}\n`
-        : normalize(existing).replace(oldPassthroughBody(hookName), passthroughBody(hookName));
+        : oldPassthroughBodies(hookName).reduce((text, body) => text.replace(body, () => passthroughBody(hookName)), normalize(existing));
 }
 
 /** The global hook that the bridge in `text` calls, or null when there is no bridge. */

@@ -11,7 +11,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { getClaudeEnvSessionId } from './claude-session';
 import { withFileLock } from './file-lock';
-import { canonicalPath, commonDirOf, isInside, worktreeOf } from './git-dir';
+import { canonicalPath, commonDirOf, isInside, resolveDotGit, worktreeOf } from './git-dir';
 import { writeFileAtomic } from './hook-utils';
 
 const SESSION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
@@ -19,8 +19,11 @@ const MAX_TURNS = 50;
 const SESSION_TTL_MS = 7 * 24 * 3600_000;
 /** A turn without a Stop event (cancelled, crashed) stops counting this long after its last event. */
 const OPEN_TURN_TTL_MS = 12 * 3600_000;
+/** A sub-agent whose end was never reported (cancelled, crashed) stops counting this long after its start. */
+const SUBAGENT_TTL_MS = 3600_000;
 const MTIME_SLACK_MS = 1000;
 const MAX_FILES = 5000;
+const MAX_CHILD_REPOS = 20;
 
 export interface AgentTurn {
     start: number;
@@ -34,6 +37,8 @@ export interface AgentSession {
     gitDir: string | null;
     lastEvent: number;
     turns: AgentTurn[];
+    /** Start times of the sub-agents still running; they can outlive the turn that started them. */
+    subagents: number[];
 }
 
 export interface CommitAgent {
@@ -57,6 +62,7 @@ export function loadAgentSession(dataDir: string, sessionId: string): AgentSessi
             gitDir: typeof raw.gitDir === 'string' ? raw.gitDir : null,
             lastEvent: typeof raw.lastEvent === 'number' ? raw.lastEvent : 0,
             turns: Array.isArray(raw.turns) ? raw.turns.filter((t) => typeof t?.start === 'number') : [],
+            subagents: Array.isArray(raw.subagents) ? raw.subagents.filter((start) => Date.now() - start < SUBAGENT_TTL_MS) : [],
         };
     } catch {
         return null;
@@ -87,12 +93,16 @@ export function recordAgentEvent(dataDir: string, event: {
             const open = turns.length > 0 && turns[turns.length - 1].end === null ? turns[turns.length - 1] : null;
             if (event.name === 'UserPromptSubmit' && !open) { turns.push({ start: now, end: null }); }
             if (event.name === 'Stop' && open) { open.end = now; }
+            const subagents = [...prev?.subagents ?? []];
+            if (event.name === 'SubagentStart') { subagents.push(now); }
+            if (event.name === 'SubagentStop') { subagents.pop(); } // the newest: one that never reported its end has to expire
             writeFileAtomic(file, JSON.stringify({
                 agent: event.agent || prev?.agent || '',
                 cwd: event.cwd || prev?.cwd || '',
                 gitDir: event.gitDir ?? prev?.gitDir ?? null,
                 lastEvent: now,
                 turns: turns.slice(-MAX_TURNS),
+                subagents,
             }));
         });
     } catch { /* attribution data only: never break the agent */ }
@@ -136,15 +146,84 @@ function mtimes(root: string, files: string[]): number[] {
     });
 }
 
-/** Uncommitted files of the worktree were modified since `sinceMs`. True when that cannot be told. */
-export function hasEditsSince(gitDir: string, sinceMs: number): boolean {
-    const root = worktreeOf(gitDir);
-    if (!root) { return true; }
+/** When `file` last changed, also by chmod or a copy that keeps the old mtime; for a deleted one, when its folder did. */
+function changeTime(root: string, file: string): number {
+    for (let target = path.join(root, file); ; target = path.dirname(target)) {
+        try {
+            const { mtimeMs, ctimeMs } = fs.lstatSync(target);
+            return Math.max(mtimeMs, ctimeMs);
+        } catch { if (target === path.dirname(target)) { return 0; } }
+    }
+}
+
+function isStashedSince(gitDir: string, sinceMs: number): boolean {
+    try { return fs.statSync(path.join(commonDirOf(gitDir), 'logs', 'refs', 'stash')).mtimeMs >= sinceMs; } catch { return false; }
+}
+
+/** NUL-separated `git status` entries, or null when they cannot be told. */
+function statusEntries(root: string, env: NodeJS.ProcessEnv): string[] | null {
+    const entries = gitList(root, ['status', '--porcelain', '-z', '--untracked-files=all', '--no-renames'], env);
+    return entries && entries.length <= MAX_FILES ? entries : null;
+}
+
+/** The submodule's checked-out commit changed: by a commit, pull or `git submodule update`. */
+function hasMovedSince(gitDir: string, sinceMs: number): boolean {
+    return ['HEAD', path.join('logs', 'HEAD')].some((name) => changeTime(gitDir, name) >= sinceMs - MTIME_SLACK_MS);
+}
+
+function isEntryChangedSince(root: string, entry: string, sinceMs: number): boolean {
+    const file = entry.slice(3);
+    // A nested repo or submodule: the folder's own time says nothing about the files in it.
+    const nested = resolveDotGit(path.join(root, file));
+    if (nested) {
+        return hasEditsSince(nested, sinceMs, path.join(root, file)) || (!entry.startsWith('??') && hasMovedSince(nested, sinceMs));
+    }
+    return changeTime(root, file) >= sinceMs - MTIME_SLACK_MS;
+}
+
+/**
+ * Moving a folder does not touch the files in it, so the folder's own time counts too. Not for
+ * folders with tracked files: their time changes with every other file added or removed there.
+ */
+function isUntrackedFolderChangedSince(root: string, entries: string[], sinceMs: number, env: NodeJS.ProcessEnv): boolean {
+    const files = entries.filter((entry) => entry.startsWith('??') && entry.slice(3, -1).includes('/')).map((entry) => entry.slice(3));
+    if (files.length === 0) { return false; }
+    const untracked = gitList(root, ['ls-files', '--others', '--directory', '--exclude-standard', '-z'], env);
+    if (!untracked) { return true; }
+    const tops = new Set(untracked.filter((name) => name.endsWith('/')).map((name) => name.slice(0, -1)));
+    const folders = new Set<string>();
+    for (const file of files) {
+        const parents = file.split('/').slice(0, -1).map((_, i, parts) => parts.slice(0, i + 1).join('/'));
+        const top = parents.findIndex((folder) => tops.has(folder));
+        if (top !== -1) { parents.slice(top).forEach((folder) => folders.add(folder)); }
+    }
+    return [...folders].some((folder) => changeTime(root, folder) >= sinceMs - MTIME_SLACK_MS);
+}
+
+/** Uncommitted files of the worktree were changed, deleted or stashed since `sinceMs`. True when that cannot be told. */
+export function hasEditsSince(gitDir: string, sinceMs: number, root = worktreeOf(gitDir)): boolean {
+    if (!root || isStashedSince(gitDir, sinceMs)) { return true; }
     // A hook's GIT_DIR / GIT_INDEX_FILE point at the repo being committed, not necessarily this one.
     const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^GIT_(DIR|INDEX_FILE|WORK_TREE|PREFIX|COMMON_DIR)$/.test(key)));
-    const entries = gitList(root, ['status', '--porcelain', '-z', '--untracked-files=all', '--no-renames'], env);
-    if (!entries) { return true; }
-    return mtimes(root, entries.map((entry) => entry.slice(3))).some((ms) => ms >= sinceMs - MTIME_SLACK_MS);
+    const entries = statusEntries(root, env);
+    return !entries || entries.some((entry) => isEntryChangedSince(root, entry, sinceMs)) || isUntrackedFolderChangedSince(root, entries, sinceMs, env);
+}
+
+/** Called by the hook of a commit: files changed since `sinceMs` that are not part of it. */
+export function hasLeftoversSince(gitDir: string, sinceMs: number): boolean {
+    const root = worktreeOf(gitDir);
+    const entries = root ? statusEntries(root, process.env)?.filter((entry) => entry[1] !== ' ') : null;
+    return !root || !entries || entries.some((entry) => isEntryChangedSince(root, entry, sinceMs)) || isUntrackedFolderChangedSince(root, entries, sinceMs, process.env);
+}
+
+/** For a session that runs in a folder above its repos: those known to have no edits since `sinceMs`. */
+export function cleanReposBelow(dataDir: string, cwd: string, sinceMs: number): string[] {
+    if (!cwd || !path.isAbsolute(cwd)) { return []; }
+    let children: string[];
+    try { children = fs.readdirSync(cwd).map((name) => path.join(cwd, name)); } catch { return []; }
+    const open = workspaceGroups(dataDir).flat().filter((root) => isInside(root, cwd));
+    const gitDirs = [...new Set([...children, ...open].map(canonicalPath))].map(resolveDotGit).filter((dir): dir is string => dir !== null);
+    return gitDirs.length > MAX_CHILD_REPOS ? [] : gitDirs.filter((gitDir) => !hasEditsSince(gitDir, sinceMs)).map(canonicalPath);
 }
 
 // ─── Commit attribution ──────────────────────────────────────────────────────
@@ -173,6 +252,16 @@ function coversRepo(session: AgentSession, gitDir: string, root: string, groups:
     if (!session.cwd || !path.isAbsolute(session.cwd)) { return false; }
     if (isInside(root, session.cwd)) { return true; }
     return groups.some((roots) => roots.some((r) => isInside(session.cwd, r)) && roots.some((r) => isInside(root, r)));
+}
+
+/**
+ * Sub-agents that may still change the repo, started by this session or another one working there.
+ * For the state kept outside any repo: by one that runs outside any.
+ */
+export function hasRunningSubagents(dataDir: string, gitDir: string, sessionId: string): boolean {
+    const root = worktreeOf(gitDir);
+    return recentSessions(dataDir).some(({ id, session }) =>
+        session.subagents.length > 0 && (id === sessionId || (root ? coversRepo(session, gitDir, root, []) : session.gitDir === null)));
 }
 
 /** The agent session this commit belongs to, judged without any pending state. */

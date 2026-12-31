@@ -58,11 +58,12 @@ setup(() => {
     delete process.env.CLAUDE_CODE_SESSION_ID;
 });
 
-teardown(() => {
+teardown(async () => {
     for (const k of ENV_KEYS) {
         if (savedEnv[k] === undefined) { delete process.env[k]; } else { process.env[k] = savedEnv[k]; }
     }
-    fs.rmSync(root, { recursive: true, force: true });
+    // Not rmSync: on Windows it cannot delete git's read-only objects.
+    await fs.promises.rm(root, { recursive: true, force: true, maxRetries: 5 });
 });
 
 // ─── Fixture helpers (real Claude Code JSONL shapes) ────────────────────────
@@ -290,7 +291,7 @@ test("commit inside a linked worktree with empty worktree state gets the full ma
     const wt = path.join(main.repo, ".claude", "worktrees", "agent-abc");
     git(main.repo, ["worktree", "add", "-q", "-b", "agent-abc", wt]);
     const wtGitDir = git(wt, ["rev-parse", "--absolute-git-dir"]);
-    assert.ok((wtGitDir).includes(path.join(".git", "worktrees")), String(wtGitDir));
+    assert.ok(path.normalize(wtGitDir).includes(path.join(".git", "worktrees")), String(wtGitDir));
     setClaudeEnv();
 
     assert.strictEqual(commit(wtGitDir), STANDARD_MARKER);

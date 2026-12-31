@@ -329,6 +329,7 @@ suite('Hook Handler Tests', function () {
     });
 
     test('Stop should write flag file with accumulated state', () => {
+        fs.writeFileSync(path.join(repoRoot, 'edited.txt'), 'x');
         dispatch(makeInput({ cwd: repoRoot, hookEventName: 'SessionStart' }));
         dispatch(makeInput({ cwd: repoRoot, hookEventName: 'UserPromptSubmit', prompt: 'Fix bug' }));
         dispatch(makeInput({ cwd: repoRoot, hookEventName: 'UserPromptSubmit', prompt: 'Add tests' }));
@@ -357,6 +358,7 @@ suite('Hook Handler Tests', function () {
     // ─── Cross-session Accumulation ────────────────────────────────────
 
     test('Multiple sessions should accumulate prompts and agents', () => {
+        fs.writeFileSync(path.join(repoRoot, 'edited.txt'), 'x');
         // Session 1
         dispatch(makeInput({ cwd: repoRoot, hookEventName: 'SessionStart', sessionId: 'session-1' }));
         dispatch(makeInput({ cwd: repoRoot, hookEventName: 'UserPromptSubmit', sessionId: 'session-1', prompt: 'Fix bug' }));
@@ -388,6 +390,7 @@ suite('Hook Handler Tests', function () {
     // ─── Merge with Inline Tracking ────────────────────────────────────
 
     test('Stop should merge with existing Inline flag', () => {
+        fs.writeFileSync(path.join(repoRoot, 'edited.txt'), 'x');
         // Simulate inline tracking already set the flag
         const flagPath = getFlagPath(gitDir);
         fs.writeFileSync(flagPath, 'Impacted by AI (Inline)');
@@ -1141,6 +1144,7 @@ suite('Claude Code Tests', function () {
     // ── End-to-end: Stop writes Claude tokens into state ─────────────────
 
     test('handleStop: reads Claude transcript tokens and models at Stop time', () => {
+        fs.writeFileSync(path.join(repoRoot, 'edited.txt'), 'x');
         const sid = 'claude-stop-e2e';
         const transcriptPath = makeClaudeTranscript(sid, [
             { model: 'claude-opus-4-5', inputTokens: 5000, outputTokens: 800, cacheReadTokens: 1200 },

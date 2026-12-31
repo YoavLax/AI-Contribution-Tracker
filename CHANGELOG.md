@@ -1,6 +1,12 @@
 # Change Log
 
 All notable changes to the "AI Contribution Tracker" extension will be documented in this file.
+## [2.6.1] - 2026-12-31
+
+### Fixed
+- **Questions no longer mark your next commit**: an agent turn that changed no files (a question, a plan, a review) left a pending marker that ended up on the next commit made by hand. Applies to Copilot and Claude Code, also when the session runs in a folder above several repositories.
+- **Git hooks written by early 2.4.0 builds are upgraded**: the repository's own `prepare-commit-msg` hook ran twice, and its other hooks were skipped in linked worktrees.
+
 ## [2.6.0] - 2026-12-31
 
 ### Fixed
