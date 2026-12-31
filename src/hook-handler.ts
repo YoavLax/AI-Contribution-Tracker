@@ -37,7 +37,7 @@ import {
 } from './claude-session';
 import { sanitizeSingleLine, unionStrings, writeFileAtomic } from './hook-utils';
 import { withFileLock } from './file-lock';
-import { CommitAgent, findCommitAgent, hasEditsSince, latestTurnStart, loadAgentSession, recordAgentEvent, sessionGitDirs } from './agent-sessions';
+import { cleanReposBelow, CommitAgent, findCommitAgent, hasEditsSince, hasLeftoversSince, hasRunningSubagents, latestTurnStart, loadAgentSession, recordAgentEvent, sessionGitDirs } from './agent-sessions';
 import { findMarker, parseFlag } from './commit-message';
 import { GIT_HOOK_EVENTS, GitHookEvent, isGenerated, isReplay, runGitHook, Stamp } from './commit-stamp';
 import { canonicalPath, commonDirOf } from './git-dir';
@@ -206,6 +206,18 @@ export interface TrackerState {
      * the session transcripts are read, scoped by the session watermark.
      */
     claudeSessionIds?: string[];
+    /**
+     * Start (epoch ms) of the first turn whose work is not committed yet. Null: the turns so
+     * far changed no files, so they do not mark a commit, but still count towards the next
+     * one an agent contributes to. Missing: unknown, treated as pending.
+     */
+    pendingSince?: number | null;
+    /** The pending work is known to have changed files: later turns cannot discard it. */
+    hasEdits?: boolean;
+    /** State recorded outside any repo: git dirs that work is known not to have changed. */
+    cleanRepos?: string[];
+    /** Set by a commit that left out files changed since this time (epoch ms). */
+    leftoverSince?: number;
 }
 
 // ─── Git Discovery ───────────────────────────────────────────────────────────
@@ -316,6 +328,7 @@ function migrateStateFromOtherRepos(targetGitDir: string, agent: CommitAgent | n
             .sort((a, b) => Date.parse(b.state.lastUpdated) - Date.parse(a.state.lastUpdated));
         for (const { gitDir, state } of candidates) {
             if (hasEditsSince(gitDir, Date.parse(state.stateCreatedAt))) { continue; }
+            Object.assign(state, { pendingSince: undefined, hasEdits: undefined });
             saveState(targetGitDir, state);
             writeFlagEagerly(targetGitDir, state);
             try { fs.unlinkSync(getStatePath(gitDir)); } catch { /* ok */ }
@@ -1067,6 +1080,7 @@ function formatInlineMarker(state: TrackerState): string {
  * - Otherwise overwrite with current state marker.
  */
 function writeFlagEagerly(gitDir: string, state: TrackerState): void {
+    if (state.pendingSince === null) { return; }
     if (state.promptCount === 0 && state.mainAgentTypes.length === 0 &&
         state.subagentTypes.length === 0 && state.subagentCount === 0) {
         return; // Nothing meaningful to write yet
@@ -1090,6 +1104,78 @@ function writeFlagEagerly(gitDir: string, state: TrackerState): void {
     } else {
         fs.writeFileSync(flagPath, stripInvisibleChars(newMarker));
     }
+}
+
+/** Agent work that only a commit may clear: known edits, or work whose recorder does not say what it changed. */
+function isWorkConfirmed(state: TrackerState, gitDir: string): boolean {
+    if (state.hasEdits) { return true; }
+    const flagPath = getFlagPath(gitDir);
+    const flag = fs.existsSync(flagPath) ? fs.readFileSync(flagPath, 'utf8') : '';
+    // Only the OpenCode plugin writes trailers. It does not maintain `pendingSince`.
+    if (flag && (parseFlag(flag)?.coAuthors.length ?? 0) > 0) { return true; }
+    if (typeof state.pendingSince === 'number') { return false; }
+    if (flag && !isInlineFlag(flag)) { return true; }
+    return state.pendingSince === undefined && (hasStateActivity(state) || (state.claudeSessionIds ?? []).length > 0);
+}
+
+/** An agent starts working: its work is pending until Stop finds that nothing was changed. */
+function markPending(state: TrackerState, gitDir: string, sessionId: string): void {
+    delete state.cleanRepos;
+    const createdAt = Date.parse(state.stateCreatedAt);
+    const turnStart = latestTurnStart(loadAgentSession(getDataDir(), sessionId));
+    if (turnStart === null || isWorkConfirmed(state, gitDir)) { state.hasEdits = true; }
+    if (typeof state.pendingSince === 'number') { return; }
+    if (state.hasEdits || turnStart === null) {
+        state.pendingSince = createdAt;
+    } else if (gitDir === getPendingStateDir()) {
+        // A commit in one repo says nothing about the others this turn has changed.
+        state.pendingSince = turnStart;
+    } else {
+        const isNewTurn = turnStart >= createdAt;
+        state.pendingSince = isNewTurn ? state.leftoverSince ?? turnStart : createdAt;
+        // The turn that made the commit may have left files out: a later one still has to find them.
+        if (!isNewTurn) { return; }
+    }
+    delete state.leftoverSince;
+}
+
+/** Raw state and flag, to notice that another session wrote them. */
+function snapshot(gitDir: string): string {
+    return [getStatePath(gitDir), getFlagPath(gitDir)].map((file) => {
+        try { return fs.readFileSync(file, 'utf8'); } catch { return ''; }
+    }).join('\0');
+}
+
+/**
+ * At the end of a turn: whether it leaves work for a later commit. Without changes a flag
+ * would mark the next, unrelated commit. When in doubt, the work stays pending.
+ */
+function settlePending(state: TrackerState, gitDir: string, cwd: string, sessionId: string): boolean {
+    markPending(state, gitDir, sessionId);
+    const since = state.pendingSince;
+    if (state.hasEdits || typeof since !== 'number' || hasRunningSubagents(getDataDir(), gitDir, sessionId)) { return true; }
+    const before = snapshot(gitDir);
+    const isPendingDir = gitDir === getPendingStateDir();
+    const cleanRepos = isPendingDir ? cleanReposBelow(getDataDir(), cwd, since) : undefined;
+    const hasEdits = !isPendingDir && hasEditsSince(gitDir, since);
+    if (snapshot(gitDir) !== before) {
+        // Another session recorded something during the scan, which can take seconds: keep that.
+        for (const key of Object.keys(state)) { Reflect.deleteProperty(state, key); }
+        Object.assign(state, loadState(gitDir));
+        if (hasEdits) { state.hasEdits = true; }
+        return true;
+    }
+    // The session may have changed any repo, so only those that were checked are ruled out.
+    if (isPendingDir) { state.cleanRepos = cleanRepos; return true; }
+    state.hasEdits = hasEdits;
+    if (!hasEdits) { state.pendingSince = null; }
+    return hasEdits;
+}
+
+/** The last sub-agent finished after its turn, so there is no Stop to come that settles the work. */
+function isSessionDone(sessionId: string): boolean {
+    const session = loadAgentSession(getDataDir(), sessionId);
+    return session !== null && session.subagents.length === 0 && session.turns.length > 0 && session.turns[session.turns.length - 1].end !== null;
 }
 
 // ─── Event Handlers ─────────────────────────────────────────────────────────
@@ -1148,6 +1234,7 @@ export function handleUserPromptSubmit(input: HookInput, gitDir: string): void {
         const agent = loadAgentSession(getDataDir(), sid)?.agent;
         if (agent && hasUserText && !source) { state.mainAgentTypes = unionStrings(state.mainAgentTypes, [agent]); }
     }
+    if (hasUserText) { markPending(state, gitDir, sid || ''); }
     if (state.activeSubagents === 0 && hasUserText) {
         state.promptCount += 1;
         const sanitized = sanitizeSingleLine(source);
@@ -1162,6 +1249,8 @@ export function handleUserPromptSubmit(input: HookInput, gitDir: string): void {
 
 export function handleSubagentStart(input: HookInput, gitDir: string): void {
     const state = loadState(gitDir);
+    const sid = input.sessionId || input.session_id || '';
+    markPending(state, gitDir, sid);
     state.activeSubagents += 1;
     state.subagentCount += 1;
     const agentType = sanitizeSingleLine(input.agent_type);
@@ -1173,12 +1262,15 @@ export function handleSubagentStart(input: HookInput, gitDir: string): void {
 
 export function handleSubagentStop(input: HookInput, gitDir: string): void {
     const state = loadState(gitDir);
+    const sid = input.sessionId || input.session_id || '';
+    markPending(state, gitDir, sid);
     if (state.activeSubagents > 0) {
         state.activeSubagents -= 1;
     } else {
         // SubagentStart was never received for this agent — count it here instead
         state.subagentCount += 1;
     }
+    if (isSessionDone(sid) && !settlePending(state, gitDir, input.cwd || '', sid)) { clearAgentFlag(gitDir); }
     // Capture agent_type here too in case SubagentStart was missed or routed elsewhere
     const agentType = sanitizeSingleLine(input.agent_type);
     if (agentType && !state.subagentTypes.includes(agentType)) {
@@ -1190,25 +1282,17 @@ export function handleSubagentStop(input: HookInput, gitDir: string): void {
 }
 
 export function handleStop(input: HookInput, gitDir: string): void {
-    let state = loadState(gitDir);
-
-    // The turn's prompt was already consumed by a commit: only edits made since then
-    // are still pending. Without any, a flag would mark the next, unrelated commit.
-    const turnSession = loadAgentSession(getDataDir(), input.sessionId || input.session_id || '');
-    const turnStart = latestTurnStart(turnSession);
-    if (turnSession && turnStart !== null && state.promptCount === 0) {
-        if (!hasEditsSince(gitDir, Math.max(turnStart, Date.parse(state.stateCreatedAt)))) {
-            if (hasStateActivity(state)) {
-                state = emptyState();
-                clearAgentFlag(gitDir);
-            }
-            state.activeSubagents = 0;
-            saveState(gitDir, state);
-            clearSessionRepo(input.sessionId || input.session_id || '');
-            return;
-        }
-        state.mainAgentTypes = unionStrings(state.mainAgentTypes, turnSession.agent ? [turnSession.agent] : []);
+    const state = loadState(gitDir);
+    const turnSessionId = input.sessionId || input.session_id || '';
+    if (!settlePending(state, gitDir, input.cwd || '', turnSessionId)) {
+        clearAgentFlag(gitDir);
+        state.activeSubagents = 0;
+        saveState(gitDir, state);
+        clearSessionRepo(turnSessionId);
+        return;
     }
+    const turnAgent = loadAgentSession(getDataDir(), turnSessionId)?.agent;
+    if (turnAgent && state.promptCount === 0) { state.mainAgentTypes = unionStrings(state.mainAgentTypes, [turnAgent]); }
 
     // Extract metadata from Copilot CLI transcript (includes full token data at shutdown)
     const sessionId = input.sessionId || input.session_id || state.sessionId;
@@ -1334,7 +1418,10 @@ export function handleStop(input: HookInput, gitDir: string): void {
  */
 function resetStateAfterCommit(gitDir: string, currentState: TrackerState): void {
     // Preserved: subagents still running. Sessions re-register on their next prompt.
-    saveState(gitDir, { ...emptyState(), activeSubagents: currentState.activeSubagents });
+    const { activeSubagents, pendingSince } = currentState;
+    const since = currentState.leftoverSince ?? (pendingSince === undefined ? Date.parse(currentState.stateCreatedAt) : pendingSince);
+    const leftover = since !== null && hasLeftoversSince(gitDir, since) ? { leftoverSince: since } : {};
+    saveState(gitDir, { ...emptyState(), activeSubagents, ...leftover });
 }
 
 function emptyState(): TrackerState {
@@ -1444,8 +1531,9 @@ function collectStamp(gitDir: string, cwd: string, previous?: Stamp<TrackerState
     };
     const inline = isInlineFlag(readFlag()) || (previous !== undefined && isInlineFlag(previous.marker));
     const agent = findCommitAgent(getDataDir(), gitDir, cwd);
-    const repoClaudeIds = loadState(gitDir).claudeSessionIds ?? [];
-    const state = loadCommitState(gitDir, agent);
+    const repoState = loadPendingState(gitDir, agent);
+    const repoClaudeIds = repoState.claudeSessionIds ?? [];
+    const state = loadCommitState(gitDir, agent, repoState);
     const flag = readFlag() ? parseFlag(readFlag()) : null;
 
     const agentClaudeId = agent?.agent === 'claude' ? agent.sessionId : null;
@@ -1503,22 +1591,30 @@ export function handleGitHook(event: GitHookEvent, call: { gitDir: string; msgFi
     });
 }
 
+/** State of turns that changed no files only counts for a commit an agent contributed to. */
+function loadPendingState(gitDir: string, agent: CommitAgent | null): TrackerState {
+    const state = loadState(gitDir);
+    return state.pendingSince === null && !agent ? emptyState() : state;
+}
+
 /** Repo state for this commit, falling back to pending (no-repo Copilot CLI) or misplaced state. */
-function loadCommitState(gitDir: string, agent: CommitAgent | null): TrackerState {
-    let state = loadState(gitDir);
+function loadCommitState(gitDir: string, agent: CommitAgent | null, repoState: TrackerState): TrackerState {
+    let state = repoState;
 
     // If local state is empty, check for pending state from Copilot CLI events
     // that arrived with no git repo context (cwd was homedir/system32).
     if (!hasStateActivity(state)) {
         const pendingDir = getPendingStateDir();
         const pendingStatePath = getStatePath(pendingDir);
-        if (fs.existsSync(pendingStatePath)) {
-            const pendingState = loadState(pendingDir);
+        const pendingState = loadState(pendingDir);
+        const isUnrelated = !agent && (pendingState.cleanRepos ?? []).includes(canonicalPath(gitDir));
+        if (fs.existsSync(pendingStatePath) && !isUnrelated) {
             if (pendingState.promptCount > 0 || pendingState.mainAgentTypes.length > 0 ||
                 pendingState.subagentCount > 0 || pendingState.subagentTypes.length > 0) {
                 // Merge pending models into existing local state (if any)
                 // then override with pending counts/types
                 state = pendingState;
+                delete state.cleanRepos;
                 if (state.models.length === 0) {
                     // Preserve any models extracted by a previous Stop event
                     const localModels = loadState(gitDir).models;
@@ -1592,25 +1688,21 @@ function refreshRepoState(state: TrackerState, claudeIds: Set<string>): TrackerS
  * read-modify-write runs under a per-repo lock so concurrent sessions never
  * drop each other's registration.
  */
-function recordClaudeSession(gitDir: string, sessionId: string): void {
+function recordClaudeEvent(gitDir: string, event: { name: string; sessionId: string; cwd: string }): void {
+    if (event.name === 'SessionStart') { return; }
     withFileLock(`${getStatePath(gitDir)}.lock`, () => {
         const state = loadState(gitDir);
-        const ids = state.claudeSessionIds ?? [];
-        if (ids.includes(sessionId)) { return; }
-        saveState(gitDir, { ...state, claudeSessionIds: [...ids, sessionId] });
+        const before = JSON.stringify(state);
+        markPending(state, gitDir, event.sessionId);
+        const mayBeDone = event.name === 'Stop' || (event.name === 'SubagentStop' && isSessionDone(event.sessionId));
+        // After a commit consumed the turn, Claude's closing message alone leaves nothing pending.
+        if (!mayBeDone || settlePending(state, gitDir, event.cwd, event.sessionId)) {
+            state.claudeSessionIds = unionStrings(state.claudeSessionIds ?? [], [event.sessionId]);
+        } else {
+            clearAgentFlag(gitDir);
+        }
+        if (JSON.stringify(state) !== before) { saveState(gitDir, state); }
     });
-}
-
-/**
- * Whether this event leaves work for a later commit. After a commit consumed the
- * turn, Stop only does so if files were edited since: otherwise Claude's closing
- * message alone would mark the next, unrelated commit.
- */
-function isClaudeWorkPending(eventName: string, sessionId: string, gitDir: string): boolean {
-    if (eventName === 'SessionStart') { return false; }
-    const turnStart = latestTurnStart(loadAgentSession(getDataDir(), sessionId));
-    if (eventName !== 'Stop' || turnStart === null) { return true; }
-    return hasEditsSince(gitDir, Math.max(turnStart, Date.parse(loadState(gitDir).stateCreatedAt)));
 }
 
 /**
@@ -1633,7 +1725,7 @@ function routeClaudeContextEvent(input: HookInput): boolean {
         if (!CLAUDE_SESSION_ID_RE.test(payloadSessionId)) { return true; }
         const name = input.hookEventName || input.hook_event_name || '';
         recordAgentEvent(getDataDir(), { name, sessionId: payloadSessionId, cwd: input.cwd || '', gitDir, agent: 'claude' });
-        if (gitDir && isClaudeWorkPending(name, payloadSessionId, gitDir)) { recordClaudeSession(gitDir, payloadSessionId); }
+        if (gitDir) { recordClaudeEvent(gitDir, { name, sessionId: payloadSessionId, cwd: input.cwd || '' }); }
         return true;
     }
     if (envSessionId !== null) {

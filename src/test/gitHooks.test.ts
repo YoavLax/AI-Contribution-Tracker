@@ -16,9 +16,7 @@ const CLAUDE_SID = '11111111-2222-4333-8444-555555555555';
 /** Agents credit themselves this way; the marker must not break the trailer. */
 const CO_AUTHOR = 'Co-authored-by: copilot-swe-agent[bot] <198982749+Copilot@users.noreply.github.com>';
 
-const suiteOnPosix = process.platform === 'win32' ? suite.skip : suite;
-
-suiteOnPosix('Git hooks (real git)', function () {
+suite('Git hooks (real git)', function () {
     this.timeout(60_000);
 
     let root = '';
@@ -92,6 +90,11 @@ suiteOnPosix('Git hooks (real git)', function () {
         fs.writeFileSync(file, JSON.stringify(session));
     }
 
+    /** Longer than the slack allowed between a file's time and the start of a turn. */
+    function pause(): void {
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1200);
+    }
+
     function writeHook(file: string, body: string): void {
         fs.mkdirSync(path.dirname(file), { recursive: true });
         fs.writeFileSync(file, body, { mode: 0o755 });
@@ -104,15 +107,16 @@ suiteOnPosix('Git hooks (real git)', function () {
         fs.mkdirSync(path.dirname(handler));
         fs.copyFileSync(HANDLER, handler);
         const runner = path.join(hooksDir, RUNNER_NAME);
-        writeHook(runner, runnerScript(handler));
+        writeHook(runner, runnerScript(handler.replace(/\\/g, '/')));
         writeHook(path.join(hooksDir, 'commit-msg'), commitMsgHook(runner));
         writeHook(path.join(hooksDir, 'prepare-commit-msg'), prepareCommitMsgHook(null, runner));
         for (const name of PASSTHROUGH_HOOKS) { writeHook(path.join(hooksDir, name), passthroughHook(name, null)); }
-        fs.writeFileSync(path.join(root, 'gitconfig'), `[user]\n\tname = Test\n\temail = test@example.com\n[core]\n\thooksPath = ${hooksDir}\n`);
+        fs.writeFileSync(path.join(root, 'gitconfig'), `[user]\n\tname = Test\n\temail = test@example.com\n[core]\n\thooksPath = ${hooksDir.replace(/\\/g, '/')}\n`);
         repo = newRepo('repo');
     });
 
-    teardown(() => fs.rmSync(root, { recursive: true, force: true }));
+    // Not rmSync: on Windows it cannot delete git's read-only objects.
+    teardown(() => fs.promises.rm(root, { recursive: true, force: true, maxRetries: 5 }));
 
     // ─── Every commit of an agent turn ─────────────────────────────────────
 
@@ -183,6 +187,364 @@ suiteOnPosix('Git hooks (real git)', function () {
         const other = newRepo('other');
         edit(other, 'a');
         assert.doesNotMatch(commit(other, 'unrelated repo'), MARKER);
+    });
+
+    // ─── Turns that change no files ────────────────────────────────────────
+
+    /** Claude Code sends the transcript path, and its transcripts tell what a session did. */
+    const CLAUDE = { sessionId: CLAUDE_SID, transcript_path: `/home/me/.claude/projects/p/${CLAUDE_SID}.jsonl` };
+
+    function answer(): void {
+        const file = path.join(root, 'claude', 'projects', 'p', `${CLAUDE_SID}.jsonl`);
+        fs.mkdirSync(path.dirname(file), { recursive: true });
+        fs.appendFileSync(file, `${JSON.stringify({
+            type: 'assistant', sessionId: CLAUDE_SID, timestamp: new Date().toISOString(), requestId: `r${Math.random()}`,
+            message: { id: `m${Math.random()}`, model: 'claude-opus-4-8', role: 'assistant', type: 'message', content: [{ type: 'text', text: 'ok' }], usage: { input_tokens: 5000, output_tokens: 1000 } },
+        })}\n`);
+    }
+
+    for (const [name, extra, id] of [['Copilot', {}, 'copilot-1'], ['Claude', CLAUDE, CLAUDE_SID]] as const) {
+        test(`a ${name} turn that changes no files does not mark the next human commit`, () => {
+            edit(repo, 'before');
+            for (let i = 0; i < 2; i++) {
+                pause();
+                prompt(repo, extra);
+                answer();
+                agent(repo, 'Stop', extra);
+                endTurnInPast(id);
+                edit(repo, `after${i}`);
+            }
+            assert.doesNotMatch(commit(repo, 'human work'), MARKER);
+            prompt(repo, extra);
+            edit(repo, 'a');
+            assert.match(commit(repo, 'agent work'), new RegExp(`Agent mode: ${name.toLowerCase()}`));
+        });
+
+        test(`a ${name} question after uncommitted work keeps the marker of that work`, () => {
+            prompt(repo, extra);
+            fs.rmSync(path.join(repo, 'base.txt'));
+            answer();
+            agent(repo, 'Stop', extra);
+            prompt(repo, extra);
+            agent(repo, 'Stop', extra);
+            endTurnInPast(id);
+            git(repo, ['add', '-A']);
+            edit(repo, 'human');
+            assert.match(commit(repo, 'work'), new RegExp(`Agent mode: ${name.toLowerCase()}`));
+        });
+    }
+
+    test('a question above several repos keeps the work of another session\'s sub-agent', () => {
+        const ws = path.join(root, 'ws');
+        const a = newRepo('ws/a');
+        prompt(ws);
+        agent(ws, 'SubagentStart', { agent_type: 'explore' });
+        agent(ws, 'Stop');
+        endTurnInPast();
+        prompt(ws, { sessionId: 'copilot-2' });
+        agent(ws, 'Stop', { sessionId: 'copilot-2' });
+        endTurnInPast('copilot-2');
+        edit(a, 'x');
+        assert.match(commit(a, 'work'), MARKER);
+    });
+
+    test('a session above several repos only leaves work behind when it changed one of them', () => {
+        const ws = path.join(root, 'ws');
+        const [a, b] = [newRepo('ws/a'), newRepo('ws/b')];
+        prompt(ws);
+        agent(ws, 'Stop');
+        endTurnInPast();
+        edit(a, 'human');
+        assert.doesNotMatch(commit(a, 'human work'), MARKER);
+
+        prompt(ws);
+        edit(b, 'x');
+        agent(ws, 'Stop');
+        endTurnInPast();
+        edit(a, 'more');
+        assert.doesNotMatch(commit(a, 'more human work'), MARKER);
+        edit(b, 'x'); // touched up by the user
+        assert.match(commit(b, 'work'), /Prompts: 2/);
+    });
+
+    for (const [name, extra, id] of [['Copilot', {}, 'copilot-1'], ['Claude', CLAUDE, CLAUDE_SID]] as const) {
+        const turn = (work: () => void): void => {
+            prompt(repo, extra);
+            work();
+            answer();
+            agent(repo, 'Stop', extra);
+            endTurnInPast(id);
+        };
+        const mode = new RegExp(`Agent mode: ${name.toLowerCase()}`);
+
+        test(`${name} work that is stashed during a question keeps its marker`, () => {
+            turn(() => edit(repo, 'a'));
+            git(repo, ['stash', '-q', '-u']);
+            pause();
+            turn(() => { /* question */ });
+            git(repo, ['stash', 'pop', '-q']);
+            git(repo, ['add', '-A']);
+            assert.match(commit(repo, 'work'), mode);
+        });
+
+        test(`${name} changes that keep the old modification time are marked`, () => {
+            fs.writeFileSync(path.join(root, 'template'), 'x');
+            fs.utimesSync(path.join(root, 'template'), 1_000_000, 1_000_000);
+            const base = path.join(repo, 'base.txt');
+            const works: Array<() => void> = [
+                ...(process.platform === 'win32' ? [] : [() => fs.chmodSync(base, 0o755)]),
+                () => {
+                    fs.copyFileSync(path.join(root, 'template'), path.join(repo, 'copied'));
+                    fs.utimesSync(path.join(repo, 'copied'), 1_000_000, 1_000_000);
+                },
+                () => fs.renameSync(path.join(repo, 'draft'), path.join(repo, 'docs')),
+            ];
+            fs.mkdirSync(path.join(repo, 'draft'));
+            fs.writeFileSync(path.join(repo, 'draft', 'a.md'), 'x');
+            fs.writeFileSync(path.join(repo, '.git', 'info', 'exclude'), 'draft\n');
+            for (const work of works) {
+                pause();
+                turn(work);
+                git(repo, ['add', '-A']);
+                assert.match(commit(repo, 'work'), mode);
+            }
+        });
+
+        test(`a ${name} sub-agent that outlives its turn is marked, before and after it stops`, () => {
+            for (const stops of [false, true]) {
+                pause();
+                turn(() => agent(repo, 'SubagentStart', { ...extra, agent_type: 'explore' }));
+                edit(repo, `a${stops}`);
+                if (stops) { agent(repo, 'SubagentStop', { ...extra, agent_type: 'explore' }); }
+                assert.match(commit(repo, 'work'), mode);
+            }
+        });
+
+        test(`a file that a ${name} turn left out of its commit is marked after a question`, () => {
+            turn(() => { edit(repo, 'a'); edit(repo, 'b'); git(repo, ['reset', '-q', 'b']); commit(repo, 'first'); });
+            pause();
+            turn(() => { /* question */ });
+            edit(repo, 'b', 'touched up by the user');
+            assert.match(commit(repo, 'rest'), mode);
+        });
+
+        test(`a file left out of the second commit of a ${name} turn is marked after a question`, () => {
+            turn(() => {
+                for (const file of ['a', 'b']) { edit(repo, file); if (file === 'a') { commit(repo, 'first'); } }
+                edit(repo, 'c');
+                git(repo, ['reset', '-q', 'c']);
+                commit(repo, 'second');
+            });
+            pause();
+            turn(() => { /* question */ });
+            edit(repo, 'c', 'touched up by the user');
+            assert.match(commit(repo, 'rest'), mode);
+        });
+
+        test(`a commit does not forget a running ${name} sub-agent, but one that crashed long ago is ignored`, () => {
+            turn(() => { edit(repo, 'a'); agent(repo, 'SubagentStart', { ...extra, agent_type: 'explore' }); });
+            assert.match(commit(repo, 'first'), mode);
+            const question = (): void => {
+                pause();
+                agent(repo, 'UserPromptSubmit', { prompt: 'x', ...extra });
+                answer();
+                agent(repo, 'Stop', extra);
+                endTurnInPast(id);
+            };
+            question();
+            edit(repo, 'b');
+            assert.match(commit(repo, 'second'), mode);
+            const file = path.join(root, 'agent-sessions', `${id}.json`);
+            const session = JSON.parse(fs.readFileSync(file, 'utf8'));
+            fs.writeFileSync(file, JSON.stringify({ ...session, subagents: [Date.now() - 2 * 3600_000] }));
+            question();
+            edit(repo, 'c');
+            assert.doesNotMatch(commit(repo, 'human work'), MARKER);
+        });
+
+        test(`a ${name} sub-agent that never reported its end expires, also when others follow`, () => {
+            const file = path.join(root, 'agent-sessions', `${id}.json`);
+            turn(() => { agent(repo, 'SubagentStart', { ...extra, agent_type: 'explore' }); edit(repo, 'a'); commit(repo, 'work'); });
+            for (let round = 0; round < 2; round++) {
+                const session = JSON.parse(fs.readFileSync(file, 'utf8'));
+                fs.writeFileSync(file, JSON.stringify({ ...session, subagents: session.subagents.map((start: number) => start - 40 * 60_000) }));
+                pause();
+                turn(() => { for (const event of ['SubagentStart', 'SubagentStop']) { agent(repo, event, { ...extra, agent_type: 'explore' }); } });
+            }
+            edit(repo, 'human');
+            assert.doesNotMatch(commit(repo, 'human work'), MARKER);
+        });
+
+        test(`a ${name} sub-agent that stops in another worktree is no longer running`, () => {
+            const worktree = path.join(root, 'wt');
+            git(repo, ['worktree', 'add', '-q', worktree]);
+            turn(() => {
+                agent(repo, 'SubagentStart', { ...extra, agent_type: 'explore' });
+                edit(repo, 'a');
+                agent(worktree, 'SubagentStop', { ...extra, agent_type: 'explore' });
+                commit(repo, 'work');
+            });
+            pause();
+            turn(() => { /* question */ });
+            edit(repo, 'human');
+            assert.doesNotMatch(commit(repo, 'human work'), MARKER);
+        });
+
+        test(`old human files next to ${name} work do not mark the next human commit`, () => {
+            fs.mkdirSync(path.join(repo, 'src'));
+            edit(repo, 'src/tracked', 'x', { old: true });
+            commit(repo, 'human');
+            fs.writeFileSync(path.join(repo, 'src', 'notes'), 'x');
+            pause();
+            turn(() => { edit(repo, 'src/new'); commit(repo, 'work'); fs.writeFileSync(path.join(repo, 'src', 'tmp'), ''); fs.rmSync(path.join(repo, 'src', 'tmp')); });
+            edit(repo, 'human');
+            assert.doesNotMatch(commit(repo, 'human work'), MARKER);
+        });
+
+        test(`a submodule only counts for ${name} when the turn changed it`, () => {
+            const sub = path.join(repo, 'sub');
+            git(repo, ['-c', 'protocol.file.allow=always', 'submodule', '--quiet', 'add', newRepo('lib'), 'sub']);
+            commit(repo, 'human: add submodule');
+            fs.writeFileSync(path.join(sub, 'base.txt'), 'old human change');
+            pause();
+            turn(() => { edit(repo, 'a'); commit(repo, 'work'); });
+            edit(repo, 'human');
+            assert.doesNotMatch(commit(repo, 'human work'), MARKER);
+
+            pause();
+            turn(() => { edit(sub, 'b'); commit(sub, 'work in the submodule'); });
+            git(repo, ['add', 'sub']);
+            assert.match(commit(repo, 'update submodule'), mode);
+        });
+
+        test(`a ${name} sub-agent still running during a question keeps its work pending`, () => {
+            turn(() => agent(repo, 'SubagentStart', { ...extra, agent_type: 'explore' }));
+            pause();
+            turn(() => { /* question */ });
+            edit(repo, 'a');
+            assert.match(commit(repo, 'work'), mode);
+        });
+
+        test(`a ${name} sub-agent that changes nothing after its turn leaves nothing pending`, () => {
+            turn(() => agent(repo, 'SubagentStart', { ...extra, agent_type: 'explore' }));
+            agent(repo, 'SubagentStop', { ...extra, agent_type: 'explore' });
+            edit(repo, 'a');
+            assert.doesNotMatch(commit(repo, 'human work'), MARKER);
+        });
+
+        test(`${name} edits are marked when the prompt was never reported`, () => {
+            agent(repo, 'SessionStart', { source: 'new', ...extra });
+            edit(repo, 'a');
+            pause();
+            answer();
+            agent(repo, 'Stop', extra);
+            assert.match(commit(repo, 'work'), mode);
+        });
+
+        test(`${name} files left out of a commit are still marked after a question; later human work is not`, () => {
+            turn(() => { edit(repo, 'a'); fs.writeFileSync(path.join(repo, 'b'), 'x'); });
+            assert.match(commit(repo, 'part'), mode);
+            pause();
+            turn(() => { /* question */ });
+            edit(repo, 'b');
+            assert.match(commit(repo, 'rest'), mode);
+            edit(repo, 'human');
+            pause();
+            turn(() => { /* question */ });
+            assert.doesNotMatch(commit(repo, 'human work'), MARKER);
+        });
+
+        test(`a ${name} turn that commits its sub-agent's work leaves nothing pending`, () => {
+            prompt(repo, extra);
+            edit(repo, 'a');
+            answer();
+            assert.match(commit(repo, 'work'), mode);
+            pause();
+            agent(repo, 'SubagentStart', { ...extra, agent_type: 'explore' });
+            agent(repo, 'SubagentStop', { ...extra, agent_type: 'explore' });
+            answer();
+            agent(repo, 'Stop', extra);
+            endTurnInPast(id);
+            edit(repo, 'b');
+            assert.doesNotMatch(commit(repo, 'human work'), MARKER);
+        });
+    }
+
+    test('a session above its repos marks work in repos it did not check, whatever other sessions ask', () => {
+        const ws = path.join(root, 'ws');
+        const deep = newRepo('ws/group/deep');
+        const outside = newRepo('elsewhere');
+        newRepo('ws/a');
+        newRepo('other/c');
+        for (const target of [deep, outside]) {
+            pause();
+            prompt(ws);
+            edit(target, 'x');
+            agent(ws, 'Stop');
+            endTurnInPast();
+            prompt(path.join(root, 'other'), { sessionId: 'copilot-2' });
+            agent(path.join(root, 'other'), 'Stop', { sessionId: 'copilot-2' });
+            endTurnInPast('copilot-2');
+            edit(target, 'x'); // touched up by the user
+            assert.match(commit(target, 'work'), MARKER, target);
+        }
+    });
+
+    test('committing one repo during a turn above several repos keeps the marker of the others', () => {
+        const ws = path.join(root, 'ws');
+        const [a, b] = [newRepo('ws/a'), newRepo('ws/b')];
+        prompt(ws);
+        edit(a, 'x');
+        edit(b, 'x');
+        assert.match(commit(a, 'work'), MARKER);
+        pause();
+        agent(ws, 'Stop');
+        endTurnInPast();
+        edit(b, 'x'); // touched up by the user
+        assert.match(commit(b, 'work'), MARKER);
+    });
+
+    test('work another session records while Stop looks for edits is kept', function () {
+        if (process.platform === 'win32') { this.skip(); } // needs a shell script in place of git
+        const slow = path.join(root, 'slow');
+        writeHook(path.join(slow, 'git'), `#!/bin/sh\nPATH="\${PATH#*:}"\ncase " $* " in *" status "*) git "$@"; s=$?; sh "${slow}/during"; exit $s ;; esac\nexec git "$@"\n`);
+        const stateFile = path.join(repo, '.git', 'ai-tracker-state.json');
+        const flagFile = path.join(repo, '.git', 'AI_IMPACT_PENDING');
+        writeHook(path.join(slow, 'during'), `#!/bin/sh\necho x > "${repo}/made"\necho "Impacted by AI (Agent mode: opencode/build)" > "${flagFile}"\necho '${JSON.stringify({ promptCount: 1, mainAgentTypes: ['opencode/build'], stateCreatedAt: new Date().toISOString(), lastUpdated: new Date().toISOString() })}' > "${stateFile}"\n`);
+        prompt(repo);
+        const payload = JSON.stringify({ hookEventName: 'Stop', cwd: repo, sessionId: 'copilot-1' });
+        assert.strictEqual(run('node', [path.join(root, 'copilot-hooks', 'hook-handler.js')], repo, { PATH: `${slow}:${process.env.PATH}` }, payload).status, 0);
+        endTurnInPast();
+        git(repo, ['add', '-A']);
+        assert.match(commit(repo, 'work'), /opencode\/build/);
+    });
+
+    test('a question does not discard pending OpenCode work', () => {
+        edit(repo, 'generated');
+        pause();
+        const now = new Date().toISOString();
+        fs.writeFileSync(path.join(repo, '.git', 'AI_IMPACT_PENDING'), 'Impacted by AI (Agent mode: opencode/build)\nCo-authored-by: OpenCode (m, 1p) <noreply@opencode.dev>');
+        fs.writeFileSync(path.join(repo, '.git', 'ai-tracker-state.json'), JSON.stringify({ promptCount: 1, mainAgentTypes: ['opencode/build'], stateCreatedAt: now, lastUpdated: now }));
+        prompt(repo);
+        agent(repo, 'Stop');
+        endTurnInPast();
+        assert.match(commit(repo, 'work'), /opencode\/build/);
+    });
+
+    test('a question does not discard pending work recorded by an older version', () => {
+        prompt(repo);
+        edit(repo, 'a');
+        agent(repo, 'Stop');
+        const file = path.join(repo, '.git', 'ai-tracker-state.json');
+        const { pendingSince, hasEdits, ...old } = JSON.parse(fs.readFileSync(file, 'utf8'));
+        assert.deepStrictEqual([typeof pendingSince, hasEdits], ['number', true]);
+        fs.writeFileSync(file, JSON.stringify({ ...old, stateCreatedAt: new Date(Date.now() - 7200_000).toISOString() }));
+        endTurnInPast();
+        const edited = Date.now() / 1000 - 3600;
+        fs.utimesSync(path.join(repo, 'a'), edited, edited);
+        prompt(repo, { sessionId: 'copilot-2' });
+        agent(repo, 'Stop', { sessionId: 'copilot-2' });
+        assert.match(commit(repo, 'work'), MARKER);
     });
 
     // ─── Worktrees and multiple repos ──────────────────────────────────────
@@ -409,6 +771,27 @@ suiteOnPosix('Git hooks (real git)', function () {
         assert.deepStrictEqual(fs.readFileSync(path.join(repo, '.git', 'ran'), 'utf8').trim().split('\n'),
             ['pre-commit', 'prepare-commit-msg', 'commit-msg', 'post-commit', 'post-checkout', 'prepare-commit-msg', 'post-commit', 'post-rewrite']);
     });
+
+    for (const revParse of ['--git-dir', '--path-format=absolute --git-common-dir']) {
+        test(`hooks written by early 2.4.0 builds (${revParse}) are upgraded: run once, also in worktrees`, () => {
+            const ran = path.join(root, 'ran');
+            for (const name of ['pre-commit', 'prepare-commit-msg']) {
+                const old = `#!/bin/sh\nLOCAL_HOOK="$(git rev-parse ${revParse})/hooks/${name}"\nif [ -f "$LOCAL_HOOK" ] && [ -x "$LOCAL_HOOK" ]; then\n    "$LOCAL_HOOK" "$@" || exit $?\nfi\n`;
+                const upgraded = name === 'pre-commit' ? passthroughHook(name, old) : prepareCommitMsgHook(old, path.join(hooksDir, RUNNER_NAME));
+                writeHook(path.join(hooksDir, name), upgraded);
+                writeHook(path.join(repo, '.git', 'hooks', name), `#!/bin/sh\necho ${name} >> "${ran}"\n`);
+            }
+            assert.strictEqual(passthroughHook('pre-push', '#!/bin/sh\nmine\n'), '#!/bin/sh\nmine\n');
+            const linked = path.join(root, 'linked');
+            git(repo, ['worktree', 'add', '-q', linked]);
+            for (const dir of [repo, linked]) {
+                fs.rmSync(ran, { force: true });
+                edit(dir, 'a');
+                commit(dir, 'work');
+                assert.deepStrictEqual(fs.readFileSync(ran, 'utf8').trim().split('\n'), ['pre-commit', 'prepare-commit-msg'], dir);
+            }
+        });
+    }
 
     test('Husky 9 repos are bridged, although its hooks always exit', () => {
         const husky = path.join(repo, '.husky', '_');

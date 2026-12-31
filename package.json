@@ -3,7 +3,7 @@
   "displayName": "AI Contribution Tracker",
   "publisher": "YoavLax",
   "description": "Tracks AI coding assistant usage metrics",
-  "version": "2.6.0",
+  "version": "2.6.1",
   "contributors": [
     "Yoav Lax",
     "David Exterman"

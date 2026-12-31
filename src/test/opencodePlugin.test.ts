@@ -151,8 +151,9 @@ suite('OpenCode Plugin — session lifecycle', function () {
         }
     });
 
-    test('session.created initializes state file with sessionId', async () => {
+    test('first prompt of a created session initializes state file with sessionId', async () => {
         await hooks.event({ event: makeSessionCreatedEvent('ses_lc_01') } as any);
+        await hooks['chat.message'](makeChatMessageInput('ses_lc_01', 'build', 'claude-sonnet-4-6'), null);
         await triggerGitDirResolution(hooks, 'ses_lc_01', repoRoot);
 
         assert.ok(fs.existsSync(getStatePath(gitDir)), 'State file should be created');
@@ -160,8 +161,9 @@ suite('OpenCode Plugin — session lifecycle', function () {
         assert.strictEqual(state.sessionId, 'ses_lc_01');
     });
 
-    test('session.created with agent sets opencode/ prefix in mainAgentTypes', async () => {
+    test('first prompt of a session created with agent sets opencode/ prefix in mainAgentTypes', async () => {
         await hooks.event({ event: makeSessionCreatedEvent('ses_lc_02', 'build') } as any);
+        await hooks['chat.message'](makeChatMessageInput('ses_lc_02', 'build', 'claude-sonnet-4-6'), null);
         await triggerGitDirResolution(hooks, 'ses_lc_02', repoRoot);
 
         const state = loadState(gitDir);
@@ -898,6 +900,8 @@ suite('OpenCode Plugin — consumed marker (commit boundary)', function () {
         try { fs.unlinkSync(getStatePath(gitDir)); } catch {}
 
         await hooks['chat.message'](makeChatMessageInput('ses_multi_01', 'build', 'gpt-4o'), null);
+        assert.ok(!fs.existsSync(getFlagPath(gitDir)), 'A prompt alone should not mark the next commit');
+        await triggerGitDirResolution(hooks, 'ses_multi_01', repoRoot);
 
         state = loadState(gitDir);
         assert.strictEqual(state.promptCount, 1,
