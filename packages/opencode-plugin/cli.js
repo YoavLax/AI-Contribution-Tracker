@@ -24,8 +24,17 @@ const HOOK_END = "# END ai-contribution-tracker-cli";
 const PASSTHROUGH_SENTINEL = "# ai-contribution-tracker-cli passthrough";
 const GIT_COMMON_ABS = [
     '_GIT_COMMON="$(git rev-parse --git-common-dir)"',
-    'case "$_GIT_COMMON" in /*) ;; *) _GIT_COMMON="$(pwd)/$_GIT_COMMON" ;; esac',
+    // `C:/...` (Git for Windows) is absolute too.
+    'case "$_GIT_COMMON" in /*|[A-Za-z]:*) ;; *) _GIT_COMMON="$(pwd)/$_GIT_COMMON" ;; esac',
 ].join("\n");
+
+const GIT_LFS_RESOLVER = [
+    'GITLFS="${GIT_LFS_PATH:-$(command -v git-lfs 2>/dev/null)}"',
+    '[ -z "$GITLFS" ] && [ -x /opt/homebrew/bin/git-lfs ] && GITLFS=/opt/homebrew/bin/git-lfs',
+    '[ -z "$GITLFS" ] && [ -x /usr/local/bin/git-lfs ] && GITLFS=/usr/local/bin/git-lfs',
+    '[ -z "$GITLFS" ] && [ -x /usr/bin/git-lfs ] && GITLFS=/usr/bin/git-lfs',
+].join("\n");
+
 function buildHookDelegation(hookName) {
     return [
         GIT_COMMON_ABS,
@@ -106,24 +115,28 @@ function appendOrCreateHook(hooksDir) {
 
 const PASSTHROUGH_HOOKS = [
     "pre-commit", "pre-push", "commit-msg",
-    "post-commit", "post-merge", "pre-rebase",
+    "post-commit", "post-merge", "pre-rebase", "post-checkout",
 ];
 
 function ensurePassthroughHooks(hooksDir) {
     for (const hookName of PASSTHROUGH_HOOKS) {
         const hookPath = path.join(hooksDir, hookName);
         if (fs.existsSync(hookPath)) continue;
-        const content = [
-            "#!/bin/sh",
-            PASSTHROUGH_SENTINEL,
-            GIT_COMMON_ABS,
-            `LOCAL_HOOK="$_GIT_COMMON/hooks/${hookName}"`,
-            'if [ -f "$LOCAL_HOOK" ] && [ -x "$LOCAL_HOOK" ]; then',
-            '    "$LOCAL_HOOK" "$@" || exit $?',
-            'fi',
-            "",
-        ].join("\n");
-        fs.writeFileSync(hookPath, content);
+
+        const lines = ["#!/bin/sh", PASSTHROUGH_SENTINEL];
+        if (hookName.startsWith("post-")) {
+            lines.push(GIT_LFS_RESOLVER);
+            lines.push(`[ -n "$GITLFS" ] && "$GITLFS" ${hookName} "$@"`);
+            lines.push("");
+        }
+        lines.push(GIT_COMMON_ABS);
+        lines.push(`LOCAL_HOOK="$_GIT_COMMON/hooks/${hookName}"`);
+        lines.push('if [ -f "$LOCAL_HOOK" ] && [ -x "$LOCAL_HOOK" ]; then');
+        lines.push('    "$LOCAL_HOOK" "$@" || exit $?');
+        lines.push('fi');
+        lines.push("");
+
+        fs.writeFileSync(hookPath, lines.join("\n"));
         try { fs.chmodSync(hookPath, "755"); } catch { }
         ok(`Created passthrough hook: ${hookName}`);
     }

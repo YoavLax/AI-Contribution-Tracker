@@ -101,7 +101,7 @@ Token data is **time-scoped** to the current session — spans from previous ses
 
 On `Stop`, the handler also parses the VS Code Copilot Chat log to extract model names — separated into **user-selected models** (`[panel/editAgent]` entries) and **sub-agent models** (`[tool/runSubagent*]` entries). Parsing is scoped by session ID and timestamp.
 
-State accumulates in `.git/ai-tracker-state.json` until consumed by the commit-msg hook.
+State accumulates in `.git/ai-tracker-state.json` until consumed by a commit.
 
 #### GitHub Copilot CLI behavior
 
@@ -128,7 +128,13 @@ When an inline suggestion is accepted, the flag is written to `.git/AI_IMPACT_PE
 
 ### 4. Git Integration
 
-A global `commit-msg` hook (auto-installed via `git config --global core.hooksPath`) fires at every commit across all your repositories. It reads `AI_IMPACT_PENDING`, appends the marker to the commit message, then removes both the flag and the state file.
+Global git hooks (auto-installed via `git config --global core.hooksPath`) run at every commit across all your repositories, and still call each repository's own hooks. `prepare-commit-msg` adds the marker, so `git commit --no-verify` does not skip it. For messages written in an editor, `commit-msg` adds it once the message is complete.
+
+A commit is marked when it consumes recorded agent or inline activity, when the agent itself runs `git commit`, or when it contains files modified during an agent turn that covers the repository. The last rule marks every commit of a turn, and commits in other worktrees or repositories of the same workspace.
+
+Known limits:
+- A message written in an editor **and** committed with `--no-verify` stays unmarked.
+- Files you edit yourself while an agent turn is running in the same repository count as part of that turn.
 
 ### 5. OpenCode Integration
 

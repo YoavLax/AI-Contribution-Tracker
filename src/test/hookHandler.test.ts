@@ -26,6 +26,13 @@ import {
     getPendingStateDir,
 } from '../hook-handler';
 
+// Hook events are attributed to the enclosing Claude session when these are set
+// (e.g. when the suite itself is launched from Claude Code); keep tests hermetic.
+delete process.env.CLAUDECODE;
+delete process.env.CLAUDE_CODE_SESSION_ID;
+delete process.env.COPILOT_CLI;
+process.env.AI_TRACKER_DATA_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'aitrack-data-'));
+
 function runGit(args: string[], cwd: string): string {
     return cp.execSync(`git ${args.join(' ')}`, { cwd, encoding: 'utf-8' });
 }
@@ -1012,10 +1019,26 @@ suite('Claude Code Tests', function () {
 
         assert.deepStrictEqual(result.models, ['claude-opus-4-5']);
         assert.ok(result.tokensByModel['claude-opus-4-5']);
-        assert.strictEqual(result.tokensByModel['claude-opus-4-5'].inputTokens, 1000);
+        // inputTokens = input_tokens (1000) + cache_creation (0) + cache_read (200) = 1200
+        assert.strictEqual(result.tokensByModel['claude-opus-4-5'].inputTokens, 1200);
         assert.strictEqual(result.tokensByModel['claude-opus-4-5'].outputTokens, 500);
         assert.strictEqual(result.tokensByModel['claude-opus-4-5'].cachedTokens, 200);
         assert.strictEqual(result.tokensByModel['claude-opus-4-5'].reasoningTokens, 0);
+    });
+
+    test('extractFromClaudeTranscript: cache_read included in inputTokens (regression)', () => {
+        const sid = 'claude-test-session-cache-regression';
+        const transcriptPath = makeClaudeTranscript(sid, [
+            { model: 'claude-opus-4-8', inputTokens: 30000, outputTokens: 5000, cacheReadTokens: 270000, cacheCreationTokens: 2000 },
+            { model: 'claude-opus-4-8', inputTokens: 25000, outputTokens: 4000, cacheReadTokens: 280000 },
+        ]);
+
+        const result = extractFromClaudeTranscript(sid, transcriptPath);
+        const t = result.tokensByModel['claude-opus-4-8'];
+
+        assert.strictEqual(t.inputTokens, 30000 + 2000 + 270000 + 25000 + 0 + 280000);
+        assert.strictEqual(t.cachedTokens, 270000 + 280000);
+        assert.ok(t.cachedTokens < t.inputTokens, 'cached must be subset of input');
     });
 
     test('extractFromClaudeTranscript: folds cache_creation into inputTokens', () => {
@@ -1137,7 +1160,8 @@ suite('Claude Code Tests', function () {
         const finalState = loadState(gitDir);
         assert.ok(finalState.models.includes('claude-opus-4-5'), 'Model should be captured from Claude transcript');
         assert.ok(finalState.tokensByModel['claude-opus-4-5'], 'Token data should be present');
-        assert.strictEqual(finalState.tokensByModel['claude-opus-4-5'].inputTokens, 5000);
+        // inputTokens = input (5000) + cache_read (1200): cached is a subset of input
+        assert.strictEqual(finalState.tokensByModel['claude-opus-4-5'].inputTokens, 6200);
         assert.strictEqual(finalState.tokensByModel['claude-opus-4-5'].outputTokens, 800);
         assert.strictEqual(finalState.tokensByModel['claude-opus-4-5'].cachedTokens, 1200);
     });

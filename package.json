@@ -3,7 +3,7 @@
   "displayName": "AI Contribution Tracker",
   "publisher": "YoavLax",
   "description": "Tracks AI coding assistant usage metrics",
-  "version": "2.5.0",
+  "version": "2.6.0",
   "contributors": [
     "Yoav Lax",
     "David Exterman"
@@ -135,5 +135,8 @@
   },
   "dependencies": {
     "axios": "^1.13.2"
+  },
+  "overrides": {
+    "shell-quote": ">=1.8.4"
   }
 }

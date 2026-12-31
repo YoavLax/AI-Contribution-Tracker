@@ -1,6 +1,7 @@
 import * as vscode from 'vscode';
 import * as fs from 'fs';
 import * as path from 'path';
+import { resolveDotGit } from './git-dir';
 
 // Minimal Git API definition
 interface GitAPI {
@@ -209,7 +210,8 @@ export class CopilotTracker implements vscode.Disposable {
      * Log the result of AI impact detection when a commit occurs
      */
     private logCommitResult(repoPath: string): void {
-        const gitDir = path.join(repoPath, '.git');
+        const gitDir = resolveDotGit(repoPath);
+        if (!gitDir) { return; }
         const flagFile = path.join(gitDir, 'AI_IMPACT_PENDING');
         
         if (!fs.existsSync(flagFile)) {
@@ -321,9 +323,9 @@ export class CopilotTracker implements vscode.Disposable {
             }
 
             if (repo) {
-                const gitDir = path.join(repo.rootUri.fsPath, '.git');
-                
-                if (fs.existsSync(gitDir)) {
+                const gitDir = resolveDotGit(repo.rootUri.fsPath);
+
+                if (gitDir) {
                     const flagFile = path.join(gitDir, 'AI_IMPACT_PENDING');
                     let finalMarker = 'Impacted by AI (Inline)';
                     
