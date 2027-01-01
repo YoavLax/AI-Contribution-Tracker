@@ -25,7 +25,7 @@ suite('Git hooks (real git)', function () {
 
     function run(cmd: string, args: string[], cwd: string, env: NodeJS.ProcessEnv = {}, input = ''): { status: number | null; out: string } {
         // Only what would leak the surrounding repo or agent: identity and signing setup must stay.
-        const inherited = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(GIT_(?!CONFIG|AUTHOR|COMMITTER)|CLAUDE|COPILOT_CLI$|COPILOT_AGENT_SESSION_ID$|AI_TRACKER_)/.test(key)));
+        const inherited = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(GIT_(?!CONFIG|AUTHOR|COMMITTER)|CLAUDE|COPILOT_CLI$|COPILOT_AGENT_SESSION_ID$|AI_TRACKER_|HERMES_|AI_AGENT$)/.test(key)));
         const result = spawnSync(cmd, args, {
             cwd, input, encoding: 'utf8',
             env: { ...inherited, HOME: root, CLAUDE_CONFIG_DIR: path.join(root, 'claude'), GIT_CONFIG_GLOBAL: path.join(root, 'gitconfig'), GIT_EDITOR: 'false', ...env },
@@ -166,6 +166,119 @@ suite('Git hooks (real git)', function () {
         assert.match(commit(repo, 'second'), MARKER);
     });
 
+    // ─── Hermes Agent ──────────────────────────────────────────────────────
+
+    const HERMES_ID = `local-${'ab12'.repeat(16)}`;
+    const hermesHome = (): string => path.join(root, 'hermes');
+    const hermesEnv = (id = HERMES_ID): NodeJS.ProcessEnv => ({ HERMES_AGENT: 'true', AI_AGENT: 'hermes-agent', HERMES_HOME: hermesHome(), HERMES_SESSION_ID: id });
+
+    /** Run SQL on a database with the tables of Hermes's own; `now` is the current time in seconds. */
+    function hermesDb(sql: string): void {
+        fs.mkdirSync(hermesHome(), { recursive: true });
+        const script = `const db = new (require('node:sqlite').DatabaseSync)(process.argv[1]); db.exec(\`
+            CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, source TEXT, parent_session_id TEXT, end_reason TEXT, model TEXT, started_at REAL);
+            CREATE TABLE IF NOT EXISTS messages (session_id TEXT, role TEXT, timestamp REAL, display_kind TEXT, _compressed_summary INTEGER DEFAULT 0, observed INTEGER DEFAULT 0);
+            CREATE TABLE IF NOT EXISTS session_model_usage (session_id TEXT, model TEXT, task TEXT DEFAULT '', input_tokens INTEGER, output_tokens INTEGER,
+                cache_read_tokens INTEGER DEFAULT 0, cache_write_tokens INTEGER DEFAULT 0, reasoning_tokens INTEGER DEFAULT 0, first_seen REAL DEFAULT 0);\`);
+            db.exec(process.argv[2].replaceAll('now', String(Date.now() / 1000)));`;
+        const { status, out } = run('node', ['-e', script, path.join(hermesHome(), 'state.db'), sql], root);
+        assert.strictEqual(status, 0, out);
+    }
+
+    function hermesHook(event: string, cwd: string, extra: object = {}): void {
+        const payload = { hook_event_name: event, session_id: HERMES_ID, cwd: root, extra: { terminal_cwd: cwd, user_message: 'top secret', ...extra } };
+        const { status, out } = run('node', [path.join(root, 'copilot-hooks', 'hook-handler.js'), 'hermes-hook'], root, { HERMES_HOME: hermesHome() }, JSON.stringify(payload));
+        assert.deepStrictEqual([status, out], [0, '{}']);
+    }
+
+    const HERMES_TURN = `INSERT INTO sessions VALUES ('${HERMES_ID}', 'cli', NULL, NULL, 'hermes-4', now);
+        INSERT INTO messages (session_id, role, timestamp) VALUES ('${HERMES_ID}', 'user', now), ('${HERMES_ID}', 'assistant', now);
+        INSERT INTO session_model_usage (session_id, model, input_tokens, output_tokens, cache_read_tokens) VALUES ('${HERMES_ID}', 'hermes-4', 600, 50, 400);`;
+
+    test('every commit Hermes makes is marked, each token counted once', () => {
+        hermesDb(HERMES_TURN);
+        edit(repo, 'a.txt');
+        assert.match(commit(repo, 'one', [], hermesEnv()), /\(Agent mode: hermes \| Model: hermes-4 \| Prompts: 1 \| Tokens: hermes-4: 1k in\/50 out \(400 cached\)\)/);
+        hermesDb('UPDATE session_model_usage SET input_tokens = input_tokens + 2000, output_tokens = 75');
+        edit(repo, 'b.txt');
+        assert.match(commit(repo, 'two', ['--no-verify'], hermesEnv()), /\(Agent mode: hermes \| Model: hermes-4 \| Tokens: hermes-4: 2k in\/25 out\)/);
+        edit(repo, 'c.txt');
+        assert.match(commit(repo, 'three', [], hermesEnv()), /\(Agent mode: hermes\)/);
+        edit(repo, 'mine.txt');
+        assert.strictEqual(markers(commit(repo, 'by a person')), 0);
+    });
+
+    test('a commit by a Hermes sub-agent counts the whole session, without its side work', () => {
+        hermesDb(`${HERMES_TURN}
+            UPDATE sessions SET end_reason = 'compression';
+            INSERT INTO sessions VALUES ('next', 'cli', '${HERMES_ID}', NULL, 'hermes-4', now), ('child', 'subagent', 'next', NULL, 'small', now), ('fork', 'cli', 'next', NULL, 'other', now);
+            INSERT INTO messages (session_id, role, timestamp, display_kind, _compressed_summary) VALUES
+                ('next', 'user', now + 0, 'notice', 0), ('next', 'user', now - 1, NULL, 1), ('child', 'user', now, NULL, 0), ('fork', 'user', now, NULL, 0);
+            INSERT INTO session_model_usage (session_id, model, task, input_tokens, output_tokens) VALUES
+                ('child', 'small', '', 3000, 30), ('next', 'titler', 'title_generation', 1000, 10), ('fork', 'other', '', 9000, 90);`);
+        edit(repo, 'a.txt');
+        const text = commit(repo, 'one', [], hermesEnv('child'));
+        assert.match(text, /Model: hermes-4 \| Prompts: 1 \| sub-Agent models: small \| sub-Agent prompts: 1 \|/);
+        assert.match(text, /titler: 1k in/);
+        assert.doesNotMatch(text, /other/);
+    });
+
+    test('Hermes commits are marked when its database or session id is unusable', () => {
+        for (const [i, id] of [HERMES_ID, '../../etc', ''].entries()) {
+            edit(repo, `${i}.txt`);
+            assert.match(commit(repo, 'x', [], hermesEnv(id)), /^Impacted by AI \(Agent mode: hermes\)$/m);
+        }
+    });
+
+    test('of Hermes and an agent around or inside it, the one at work is credited', () => {
+        const claudeId = '11111111-2222-4333-8444-555555555555';
+        const both = { ...hermesEnv(), CLAUDECODE: '1', CLAUDE_CODE_SESSION_ID: claudeId };
+        const agentOf = (env: NodeJS.ProcessEnv): string | undefined => {
+            edit(repo, 'a.txt');
+            return /Agent mode: ([^|)]+)/.exec(commit(repo, 'x', [], env))?.[1].trim();
+        };
+        const claude = (event: string): void => {
+            agent(path.dirname(repo), event, { sessionId: claudeId, transcript_path: path.join(root, 'claude', 'projects', 'p', `${claudeId}.jsonl`) });
+        };
+        hermesDb(HERMES_TURN);
+        assert.strictEqual(agentOf(both), 'hermes', 'only the variables of Claude');
+        assert.strictEqual(agentOf({ ...hermesEnv(), COPILOT_CLI: '1' }), 'hermes', 'only the variable of Copilot');
+        claude('UserPromptSubmit');
+        assert.strictEqual(agentOf(both), 'claude', 'Claude started by Hermes');
+        pause();
+        hermesDb(`INSERT INTO messages (session_id, role, timestamp) VALUES ('${HERMES_ID}', 'user', now)`);
+        assert.match(agentOf(both) ?? '', /hermes/, 'Hermes started by Claude');
+    });
+
+    test('with hooks, a person committing Hermes edits gets a marker, a question leaves none', () => {
+        hermesDb(HERMES_TURN);
+        edit(repo, 'mine.txt');
+        pause();
+        hermesHook('pre_llm_call', repo);
+        hermesHook('on_session_end', repo);
+        assert.strictEqual(markers(commit(repo, 'mine')), 0);
+
+        hermesHook('pre_llm_call', repo);
+        edit(repo, 'a.txt');
+        hermesHook('pre_llm_call', repo, { platform: 'subagent' });
+        hermesHook('on_session_end', repo);
+        assert.match(commit(repo, 'its work'), /Agent mode: hermes \| Model: hermes-4 \| Prompts: 1/);
+
+        const stored = fs.readdirSync(root, { recursive: true, encoding: 'utf8' }).filter((file) => file.endsWith('.json'));
+        assert.ok(stored.some((file) => file.includes(HERMES_ID)));
+        for (const file of stored) { assert.ok(!fs.readFileSync(path.join(root, file), 'utf8').includes('top secret'), file); }
+    });
+
+    test('a Hermes chat in the home folder does not claim the repos below it', () => {
+        hermesDb(HERMES_TURN);
+        const home = fs.realpathSync(root);
+        const env = process.platform === 'win32' ? { USERPROFILE: home } : { HOME: home };
+        const payload = JSON.stringify({ hook_event_name: 'pre_llm_call', session_id: HERMES_ID, extra: { terminal_cwd: home } });
+        run('node', [path.join(root, 'copilot-hooks', 'hook-handler.js'), 'hermes-hook'], root, { HERMES_HOME: hermesHome(), ...env }, payload);
+        edit(repo, 'a.txt');
+        assert.strictEqual(markers(commit(repo, 'mine')), 0);
+    });
+
     // ─── Human commits stay unmarked ───────────────────────────────────────
 
     test('human commits are not marked', () => {
@@ -231,6 +344,32 @@ suite('Git hooks (real git)', function () {
             git(repo, ['add', '-A']);
             edit(repo, 'human');
             assert.match(commit(repo, 'work'), new RegExp(`Agent mode: ${name.toLowerCase()}`));
+        });
+    }
+
+    for (const [name, id, send] of [
+        ['Claude', CLAUDE_SID, (event, dir) => { if (event === 'Stop') { answer(); } agent(dir, event, { prompt: 'do it', ...CLAUDE }); }],
+        ['Hermes', HERMES_ID, (event, dir) => hermesHook(event === 'Stop' ? 'on_session_end' : 'pre_llm_call', dir)],
+    ] as Array<[string, string, (event: 'UserPromptSubmit' | 'Stop', dir: string) => void]>) {
+        test(`a ${name} turn that ends in another folder only marks the repos it changed`, () => {
+            hermesDb(HERMES_TURN);
+            const other = newRepo('other');
+            for (const end of [other, root]) {
+                edit(repo, 'before');
+                pause();
+                send('UserPromptSubmit', repo);
+                send('Stop', end);
+                endTurnInPast(id);
+                assert.doesNotMatch(commit(repo, 'human work'), MARKER);
+            }
+            pause();
+            send('UserPromptSubmit', repo);
+            edit(repo, 'a');
+            send('Stop', other);
+            endTurnInPast(id);
+            edit(other, 'b');
+            assert.doesNotMatch(commit(other, 'human work'), MARKER);
+            assert.match(commit(repo, 'agent work'), new RegExp(`Agent mode: ${name.toLowerCase()}`));
         });
     }
 

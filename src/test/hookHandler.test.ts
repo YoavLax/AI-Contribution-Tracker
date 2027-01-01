@@ -31,6 +31,8 @@ import {
 delete process.env.CLAUDECODE;
 delete process.env.CLAUDE_CODE_SESSION_ID;
 delete process.env.COPILOT_CLI;
+delete process.env.HERMES_AGENT;
+delete process.env.AI_AGENT;
 process.env.AI_TRACKER_DATA_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'aitrack-data-'));
 
 function runGit(args: string[], cwd: string): string {

@@ -1,6 +1,15 @@
 # Change Log
 
 All notable changes to the "AI Contribution Tracker" extension will be documented in this file.
+## [2.7.0] - 2027-01-01
+
+### Added
+- **Hermes Agent**: commits made by Hermes and its sub-agents are marked automatically, with prompts, models and tokens from Hermes's own database.
+- **Optional Hermes hooks**: *AI Tracker: Enable Hermes Agent Hooks* also marks commits you make of Hermes's work. Hermes asks for your approval first. *AI Tracker: Remove Hermes Agent Hooks* undoes it.
+
+### Fixed
+- **Claude Code questions that end in another folder no longer mark your next commit**: when Claude changed to another folder during a turn that changed no files, the first repository stayed pending.
+
 ## [2.6.1] - 2026-12-31
 
 ### Fixed

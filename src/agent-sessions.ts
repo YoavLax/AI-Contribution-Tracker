@@ -10,6 +10,7 @@ import { execFileSync } from 'child_process';
 import * as fs from 'fs';
 import * as path from 'path';
 import { getClaudeEnvSessionId } from './claude-session';
+import { getHermesEnv, lastHermesPrompt } from './hermes-session';
 import { withFileLock } from './file-lock';
 import { canonicalPath, commonDirOf, isInside, resolveDotGit, worktreeOf } from './git-dir';
 import { writeFileAtomic } from './hook-utils';
@@ -35,6 +36,8 @@ export interface AgentSession {
     agent: string;
     cwd: string;
     gitDir: string | null;
+    /** Every repo the current or latest turn reported from: agents change folder while they work. */
+    turnGitDirs: string[];
     lastEvent: number;
     turns: AgentTurn[];
     /** Start times of the sub-agents still running; they can outlive the turn that started them. */
@@ -60,6 +63,7 @@ export function loadAgentSession(dataDir: string, sessionId: string): AgentSessi
             agent: typeof raw.agent === 'string' ? raw.agent : '',
             cwd: typeof raw.cwd === 'string' ? raw.cwd : '',
             gitDir: typeof raw.gitDir === 'string' ? raw.gitDir : null,
+            turnGitDirs: Array.isArray(raw.turnGitDirs) ? raw.turnGitDirs.filter((dir) => typeof dir === 'string') : [],
             lastEvent: typeof raw.lastEvent === 'number' ? raw.lastEvent : 0,
             turns: Array.isArray(raw.turns) ? raw.turns.filter((t) => typeof t?.start === 'number') : [],
             subagents: Array.isArray(raw.subagents) ? raw.subagents.filter((start) => Date.now() - start < SUBAGENT_TTL_MS) : [],
@@ -94,12 +98,16 @@ export function recordAgentEvent(dataDir: string, event: {
             if (event.name === 'UserPromptSubmit' && !open) { turns.push({ start: now, end: null }); }
             if (event.name === 'Stop' && open) { open.end = now; }
             const subagents = [...prev?.subagents ?? []];
+            const isNewTurn = event.name === 'UserPromptSubmit' && !open && subagents.length === 0;
+            const turnGitDirs = new Set(isNewTurn ? [] : prev?.turnGitDirs);
+            if (event.gitDir) { turnGitDirs.add(event.gitDir); }
             if (event.name === 'SubagentStart') { subagents.push(now); }
             if (event.name === 'SubagentStop') { subagents.pop(); } // the newest: one that never reported its end has to expire
             writeFileAtomic(file, JSON.stringify({
                 agent: event.agent || prev?.agent || '',
                 cwd: event.cwd || prev?.cwd || '',
                 gitDir: event.gitDir ?? prev?.gitDir ?? null,
+                turnGitDirs: [...turnGitDirs],
                 lastEvent: now,
                 turns: turns.slice(-MAX_TURNS),
                 subagents,
@@ -228,13 +236,29 @@ export function cleanReposBelow(dataDir: string, cwd: string, sinceMs: number): 
 
 // ─── Commit attribution ──────────────────────────────────────────────────────
 
-/** The agent that is running this process, if any. */
-export function envAgent(env: NodeJS.ProcessEnv = process.env): CommitAgent | null {
+/** Claude Code or Copilot CLI, when their variables are in the environment. */
+function claudeOrCopilot(env: NodeJS.ProcessEnv): CommitAgent | null {
     const claude = getClaudeEnvSessionId(env);
     if (claude) { return { agent: 'claude', sessionId: claude }; }
     if (env.COPILOT_CLI !== '1') { return null; }
     const id = env.COPILOT_AGENT_SESSION_ID;
     return { agent: 'copilot', sessionId: id && SESSION_ID_RE.test(id) ? id : null };
+}
+
+/**
+ * The agent that is running this process, if any. Hermes passes on the variables of an agent it
+ * was started from, so with both present the one whose turn began last is the one at work.
+ */
+export function envAgent(dataDir: string, env: NodeJS.ProcessEnv = process.env): CommitAgent | null {
+    const other = claudeOrCopilot(env);
+    const hermes = getHermesEnv(env);
+    if (!hermes) { return other; }
+    const agent = { agent: 'hermes', sessionId: hermes.sessionId };
+    const session = other?.sessionId ? loadAgentSession(dataDir, other.sessionId) : null;
+    const turn = session?.turns[session.turns.length - 1];
+    if (!session || !turn || turn.end !== null || Date.now() - session.lastEvent > OPEN_TURN_TTL_MS) { return agent; }
+    const prompt = hermes.sessionId ? lastHermesPrompt(hermes.home, hermes.sessionId) : null;
+    return prompt !== null && turn.start > prompt ? other : agent;
 }
 
 /** Root folders open together in one editor window, as recorded by the extension. */
@@ -266,7 +290,7 @@ export function hasRunningSubagents(dataDir: string, gitDir: string, sessionId: 
 
 /** The agent session this commit belongs to, judged without any pending state. */
 export function findCommitAgent(dataDir: string, gitDir: string, cwd: string): CommitAgent | null {
-    const fromEnv = envAgent();
+    const fromEnv = envAgent(dataDir);
     if (fromEnv) { return fromEnv; }
 
     const root = worktreeOf(gitDir) ?? path.resolve(cwd);

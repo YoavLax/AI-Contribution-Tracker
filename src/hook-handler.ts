@@ -35,12 +35,14 @@ import {
     mergeTokens,
     recordNestedCopilotSession,
 } from './claude-session';
+import { collectHermesActivity, HERMES_EVENTS, hermesHome, hermesRootSession, rememberHermesHome } from './hermes-session';
 import { sanitizeSingleLine, unionStrings, writeFileAtomic } from './hook-utils';
 import { withFileLock } from './file-lock';
-import { cleanReposBelow, CommitAgent, findCommitAgent, hasEditsSince, hasLeftoversSince, hasRunningSubagents, latestTurnStart, loadAgentSession, recordAgentEvent, sessionGitDirs } from './agent-sessions';
+import { cleanReposBelow, CommitAgent, envAgent, findCommitAgent, hasEditsSince, hasLeftoversSince, hasRunningSubagents, latestTurnStart, loadAgentSession, recordAgentEvent, sessionGitDirs } from './agent-sessions';
 import { findMarker, parseFlag } from './commit-message';
 import { GIT_HOOK_EVENTS, GitHookEvent, isGenerated, isReplay, runGitHook, Stamp } from './commit-stamp';
-import { canonicalPath, commonDirOf } from './git-dir';
+import { canonicalPath, commonDirOf, isInside } from './git-dir';
+import { openReadOnlyDb } from './sqlite';
 
 // ─── Portable Path Resolution ────────────────────────────────────────────────
 // The core logic runs in two contexts:
@@ -114,44 +116,6 @@ export function resolveOtelDbPath(): string | null {
     return best ? best.p : null;
 }
 
-interface ReadOnlyDb {
-    all(sql: string, params: unknown[]): Array<Record<string, unknown>>;
-    close(): void;
-}
-
-/**
- * Open a read-only SQLite handle, supporting both Bun (bun:sqlite, used by the
- * compiled binary) and Node 22+ (node:sqlite, used by the VS Code extension).
- * Uses runtime `require` (kept out of static bundler analysis via the `external`
- * config) so neither driver is eagerly resolved in the wrong runtime.
- */
-function openReadOnlyDb(dbPath: string): ReadOnlyDb | null {
-    const g = globalThis as unknown as { Bun?: unknown };
-    if (g.Bun) {
-        try {
-            const { Database } = require('bun:sqlite');
-            const db = new Database(dbPath, { readonly: true });
-            return {
-                all: (sql, params) => db.query(sql).all(...params) as Array<Record<string, unknown>>,
-                close: () => db.close(),
-            };
-        } catch {
-            return null;
-        }
-    }
-    try {
-        // node:sqlite is built-in since Node 22 — no npm dependency needed
-        const { DatabaseSync } = require('node:sqlite') as typeof import('node:sqlite');
-        const db = new DatabaseSync(dbPath, { readOnly: true });
-        return {
-            all: (sql, params) => db.prepare(sql).all(...(params as Array<string | number | bigint | null | Uint8Array>)) as Array<Record<string, unknown>>,
-            close: () => db.close(),
-        };
-    } catch {
-        return null;
-    }
-}
-
 // ─── Types ───────────────────────────────────────────────────────────────────
 
 export interface HookInput {
@@ -206,6 +170,8 @@ export interface TrackerState {
      * the session transcripts are read, scoped by the session watermark.
      */
     claudeSessionIds?: string[];
+    /** The same for Hermes sessions, which are read from Hermes's own database. */
+    hermesSessionIds?: string[];
     /**
      * Start (epoch ms) of the first turn whose work is not committed yet. Null: the turns so
      * far changed no files, so they do not mark a commit, but still count towards the next
@@ -461,6 +427,9 @@ export function loadState(gitDir: string): TrackerState {
             if (!Array.isArray(parsed.claudeSessionIds)) {
                 parsed.claudeSessionIds = [];
             }
+            if (!Array.isArray(parsed.hermesSessionIds)) {
+                parsed.hermesSessionIds = [];
+            }
             if (typeof parsed.stateCreatedAt !== 'string') {
                 parsed.stateCreatedAt = parsed.lastUpdated || new Date().toISOString();
             }
@@ -498,6 +467,7 @@ export function loadState(gitDir: string): TrackerState {
         lastUpdated: new Date().toISOString(),
         tokensByModel: {},
         claudeSessionIds: [],
+        hermesSessionIds: [],
     };
 }
 
@@ -1115,7 +1085,7 @@ function isWorkConfirmed(state: TrackerState, gitDir: string): boolean {
     if (flag && (parseFlag(flag)?.coAuthors.length ?? 0) > 0) { return true; }
     if (typeof state.pendingSince === 'number') { return false; }
     if (flag && !isInlineFlag(flag)) { return true; }
-    return state.pendingSince === undefined && (hasStateActivity(state) || (state.claudeSessionIds ?? []).length > 0);
+    return state.pendingSince === undefined && (hasStateActivity(state) || (state.claudeSessionIds ?? []).length > 0 || (state.hermesSessionIds ?? []).length > 0);
 }
 
 /** An agent starts working: its work is pending until Stop finds that nothing was changed. */
@@ -1441,6 +1411,7 @@ function emptyState(): TrackerState {
         lastUpdated: now,
         tokensByModel: {},
         claudeSessionIds: [],
+        hermesSessionIds: [],
     };
 }
 
@@ -1488,17 +1459,26 @@ function consumeClaudeSessionSafely(sessionId: string, nowMs: number): AgentActi
     }
 }
 
-/** Fold transcript-derived Claude activity into the marker state (agent mode: claude). */
-function withClaudeActivity(state: TrackerState, claude: AgentActivity): TrackerState {
+/** Activity of the Hermes sessions since their last commit; `known` is false when a database could not be read. */
+function consumeHermesSessions(sessionIds: string[], nowMs: number): { activity: AgentActivity; known: boolean } {
+    const results = sessionIds.map((sid) => collectHermesActivity(getDataDir(), sid, nowMs));
+    return {
+        activity: results.reduce<AgentActivity>((acc, activity) => activity ? mergeActivity(acc, activity) : acc, emptyActivity()),
+        known: !results.includes(null),
+    };
+}
+
+/** Fold the activity read from an agent's own session records into the marker state. */
+function withAgentActivity(state: TrackerState, agent: 'claude' | 'hermes', activity: AgentActivity): TrackerState {
     return {
         ...state,
-        mainAgentTypes: unionStrings(state.mainAgentTypes, ['claude']),
-        models: unionStrings(state.models, claude.mainModels),
-        promptCount: state.promptCount + claude.promptCount,
-        subagentTypes: unionStrings(state.subagentTypes, claude.subagentTypes),
-        subagentModels: unionStrings(state.subagentModels, claude.subagentModels),
-        subagentCount: state.subagentCount + claude.subagentCount,
-        tokensByModel: mergeTokens(state.tokensByModel, claude.tokensByModel),
+        mainAgentTypes: unionStrings(state.mainAgentTypes, [agent]),
+        models: unionStrings(state.models, activity.mainModels),
+        promptCount: state.promptCount + activity.promptCount,
+        subagentTypes: unionStrings(state.subagentTypes, activity.subagentTypes),
+        subagentModels: unionStrings(state.subagentModels, activity.subagentModels),
+        subagentCount: state.subagentCount + activity.subagentCount,
+        tokensByModel: mergeTokens(state.tokensByModel, activity.tokensByModel),
     };
 }
 
@@ -1522,6 +1502,7 @@ function mergeStates(previous: TrackerState, state: TrackerState): TrackerState 
  * Claude Code sessions are attributed from their transcripts: the session running
  * `git commit` (any repo or worktree) plus sessions recorded in this repo's state.
  * Each session only contributes activity since its watermark, which is then advanced.
+ * Hermes sessions work the same way, read from Hermes's database.
  * Other agents use the repo state, or their session record when the state is already
  * consumed by an earlier commit or was recorded in another repo.
  */
@@ -1542,8 +1523,14 @@ function collectStamp(gitDir: string, cwd: string, previous?: Stamp<TrackerState
     const nowMs = Date.now();
     const claude = claudeIds.reduce((acc, sid) => mergeActivity(acc, consumeClaudeSessionSafely(sid, nowMs)), emptyActivity());
 
+    const isHermes = agent?.agent === 'hermes';
+    const hermesIds = unionStrings(isHermes && agent.sessionId ? [agent.sessionId] : [],
+        unionStrings(repoState.hermesSessionIds ?? [], state.hermesSessionIds ?? []));
+    const { activity: hermes, known: isHermesKnown } = consumeHermesSessions(hermesIds, nowMs);
+    const hasHermes = isHermes || hasActivity(hermes) || !isHermesKnown;
+
     let result = state;
-    if (agent && !agentClaudeId && !hasStateActivity(state)) {
+    if (agent && !agentClaudeId && !isHermes && !hasStateActivity(state)) {
         result = {
             ...state,
             mainAgentTypes: unionStrings(state.mainAgentTypes, [agent.agent]),
@@ -1554,14 +1541,15 @@ function collectStamp(gitDir: string, cwd: string, previous?: Stamp<TrackerState
     // Handlers of older versions counted Claude prompts in the repo state too: those are already in `claude`.
     const countedTwice = hasActivity(claude) && state.sessionIds.length > 0 &&
         state.sessionIds.every((sid) => claudeIds.includes(sid)) && state.mainAgentTypes.every((type) => type === 'claude');
-    const attributed = agent !== null || hasActivity(claude) || hasStateActivity(state);
+    const attributed = agent !== null || hasActivity(claude) || hasHermes || hasStateActivity(state);
     if (!attributed && !flag) { return previous ?? null; }
     if (countedTwice) { result = emptyState(); } else if (attributed) { result = refreshRepoState(result, new Set(claudeIds)); }
-    if (agentClaudeId || hasActivity(claude)) { result = withClaudeActivity(result, claude); }
+    if (agentClaudeId || hasActivity(claude)) { result = withAgentActivity(result, 'claude', claude); }
+    if (hasHermes) { result = withAgentActivity(result, 'hermes', hermes); }
 
     const coAuthors = unionStrings(previous?.coAuthors ?? [], flag?.coAuthors ?? []);
     // A flag with trailers was written by the OpenCode plugin, which knows its own details best.
-    if (flag && !previous && !hasActivity(claude) && (!attributed || flag.coAuthors.length > 0)) {
+    if (flag && !previous && !hasActivity(claude) && !hasHermes && (!attributed || flag.coAuthors.length > 0)) {
         return { marker: stripInvisibleChars(flag.marker), coAuthors, state: result };
     }
     if (previous) { result = mergeStates(previous.state, result); }
@@ -1583,6 +1571,7 @@ export function handleCommitMsg(input: HookInput, gitDir: string): void {
 export function handleGitHook(event: GitHookEvent, call: { gitDir: string; msgFile: string; source?: string; cwd: string }): void {
     const { gitDir, cwd } = call;
     runGitHook<TrackerState>(event, call, {
+        agent: () => envAgent(getDataDir()),
         collect: (previous) => collectStamp(gitDir, cwd, previous),
         consume: () => {
             resetStateAfterCommit(gitDir, loadState(gitDir));
@@ -1683,26 +1672,38 @@ function refreshRepoState(state: TrackerState, claudeIds: Set<string>): TrackerS
 
 // ─── Main Dispatch ───────────────────────────────────────────────────────────
 
+type SessionKey = 'claudeSessionIds' | 'hermesSessionIds';
+interface SessionEvent { name: string; sessionId: string; cwd: string }
+
 /**
- * Record "Claude session X touched this repo" (idempotent; no counters). The
+ * Record "session X of this agent touched this repo" (idempotent; no counters). The
  * read-modify-write runs under a per-repo lock so concurrent sessions never
  * drop each other's registration.
  */
-function recordClaudeEvent(gitDir: string, event: { name: string; sessionId: string; cwd: string }): void {
-    if (event.name === 'SessionStart') { return; }
+function recordRepoEvent(gitDir: string, key: SessionKey, event: SessionEvent): void {
     withFileLock(`${getStatePath(gitDir)}.lock`, () => {
         const state = loadState(gitDir);
         const before = JSON.stringify(state);
         markPending(state, gitDir, event.sessionId);
         const mayBeDone = event.name === 'Stop' || (event.name === 'SubagentStop' && isSessionDone(event.sessionId));
-        // After a commit consumed the turn, Claude's closing message alone leaves nothing pending.
+        // After a commit consumed the turn, the agent's closing message alone leaves nothing pending.
         if (!mayBeDone || settlePending(state, gitDir, event.cwd, event.sessionId)) {
-            state.claudeSessionIds = unionStrings(state.claudeSessionIds ?? [], [event.sessionId]);
+            state[key] = unionStrings(state[key] ?? [], [event.sessionId]);
         } else {
             clearAgentFlag(gitDir);
         }
         if (JSON.stringify(state) !== before) { saveState(gitDir, state); }
     });
+}
+
+/** Record an event in the repo it came from. The end of a turn also settles the other repos that turn was in. */
+function recordSessionEvent(gitDir: string | null, key: SessionKey, event: SessionEvent): void {
+    if (event.name === 'SessionStart') { return; }
+    if (gitDir) { recordRepoEvent(gitDir, key, event); }
+    if (event.name !== 'Stop' && !(event.name === 'SubagentStop' && isSessionDone(event.sessionId))) { return; }
+    for (const other of loadAgentSession(getDataDir(), event.sessionId)?.turnGitDirs ?? []) {
+        if (other !== gitDir && fs.existsSync(other)) { recordRepoEvent(other, key, event); }
+    }
 }
 
 /**
@@ -1725,7 +1726,7 @@ function routeClaudeContextEvent(input: HookInput): boolean {
         if (!CLAUDE_SESSION_ID_RE.test(payloadSessionId)) { return true; }
         const name = input.hookEventName || input.hook_event_name || '';
         recordAgentEvent(getDataDir(), { name, sessionId: payloadSessionId, cwd: input.cwd || '', gitDir, agent: 'claude' });
-        if (gitDir) { recordClaudeEvent(gitDir, { name, sessionId: payloadSessionId, cwd: input.cwd || '' }); }
+        recordSessionEvent(gitDir, 'claudeSessionIds', { name, sessionId: payloadSessionId, cwd: input.cwd || '' });
         return true;
     }
     if (envSessionId !== null) {
@@ -1733,6 +1734,32 @@ function routeClaudeContextEvent(input: HookInput): boolean {
         return true;
     }
     return false;
+}
+
+/** What a Hermes hook sends. It also holds the whole conversation, which must never be stored or logged. */
+interface HermesPayload {
+    hook_event_name?: unknown;
+    session_id?: unknown;
+    extra?: { platform?: unknown; terminal_cwd?: unknown };
+}
+
+/** Record a Hermes hook event; everything else about the session is read from Hermes's database at commit time. */
+export function handleHermesHook(payload: HermesPayload): void {
+    const name = HERMES_EVENTS[String(payload.hook_event_name)];
+    // A sub-agent reports its own turns too, but the work belongs to the session that started it.
+    if (!name || typeof payload.session_id !== 'string' || payload.extra?.platform === 'subagent') { return; }
+    const home = hermesHome();
+    const sessionId = hermesRootSession(home, payload.session_id);
+    if (!sessionId) { return; }
+    let folder = payload.extra?.terminal_cwd;
+    if (typeof folder === 'string' && process.platform === 'win32') { folder = folder.replace(/^\/([a-z])(?=\/|$)/i, '$1:'); } // Git Bash
+    const cwd = typeof folder === 'string' && path.isAbsolute(folder) && fs.existsSync(folder) ? folder : '';
+    const gitDir = cwd ? findGitDir(cwd) : null;
+    rememberHermesHome(getDataDir(), sessionId, home);
+    // A chat session runs in the home folder: that does not make every repo below it Hermes's work.
+    const isAboveEverything = cwd !== '' && !gitDir && isInside(os.homedir(), cwd);
+    recordAgentEvent(getDataDir(), { name, sessionId, cwd: isAboveEverything ? '' : cwd, gitDir, agent: 'hermes' });
+    recordSessionEvent(gitDir, 'hermesSessionIds', { name, sessionId, cwd });
 }
 
 export function dispatch(input: HookInput): { continue: boolean } {
@@ -1801,12 +1828,25 @@ export function dispatch(input: HookInput): { continue: boolean } {
 
 // ─── CLI Entry Point ─────────────────────────────────────────────────────────
 
+/** Entry point of the Hermes hooks. Always succeeds: nothing here may disturb the agent. */
+export function runHermesHook(): void {
+    try {
+        handleHermesHook(JSON.parse(fs.readFileSync(0, 'utf8')) as HermesPayload);
+    } catch { /* attribution data only */ }
+    process.stdout.write('{}');
+}
+
 function main(): void {
     const [event, gitDir, msgFile, source] = process.argv.slice(2);
     const gitHook = GIT_HOOK_EVENTS.find((name) => name === event);
     if (gitHook) {
         // A failure exits non-zero, so the shell hook can fall back to the pending flag.
         handleGitHook(gitHook, { gitDir, msgFile, source, cwd: process.cwd() });
+        return;
+    }
+
+    if (event === 'hermes-hook') {
+        runHermesHook();
         return;
     }
 
