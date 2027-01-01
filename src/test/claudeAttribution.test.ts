@@ -36,7 +36,7 @@ const HAIKU = "claude-haiku-4-5";
 
 const ENV_KEYS = [
     "COPILOT_CLI",     "CLAUDECODE", "CLAUDE_CODE_SESSION_ID", "CLAUDE_CONFIG_DIR",
-    "AI_TRACKER_DATA_DIR", "AI_TRACKER_COPILOT_DIR",
+    "AI_TRACKER_DATA_DIR", "AI_TRACKER_COPILOT_DIR", "HERMES_AGENT", "AI_AGENT",
 ] as const;
 let savedEnv: Record<string, string | undefined> = {};
 let root = "";
@@ -55,6 +55,8 @@ setup(() => {
     process.env.AI_TRACKER_DATA_DIR = dataDir;
     delete process.env.CLAUDECODE;
     delete process.env.COPILOT_CLI;
+    delete process.env.HERMES_AGENT;
+    delete process.env.AI_AGENT;
     delete process.env.CLAUDE_CODE_SESSION_ID;
 });
 

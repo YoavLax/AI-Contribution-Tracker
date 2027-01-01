@@ -3,7 +3,7 @@
   "displayName": "AI Contribution Tracker",
   "publisher": "YoavLax",
   "description": "Tracks AI coding assistant usage metrics",
-  "version": "2.6.1",
+  "version": "2.7.0",
   "contributors": [
     "Yoav Lax",
     "David Exterman"
@@ -64,6 +64,14 @@
       {
         "command": "aiTracker.removeClaudeCodeHooks",
         "title": "AI Tracker: Remove Claude Code Hooks"
+      },
+      {
+        "command": "aiTracker.enableHermesHooks",
+        "title": "AI Tracker: Enable Hermes Agent Hooks"
+      },
+      {
+        "command": "aiTracker.removeHermesHooks",
+        "title": "AI Tracker: Remove Hermes Agent Hooks"
       }
     ],
     "configuration": {
@@ -121,12 +129,12 @@
     "test": "vscode-test"
   },
   "devDependencies": {
+    "@opencode-ai/plugin": "^1.15.10",
     "@types/mocha": "^10.0.10",
     "@types/node": "22.x",
     "@types/vscode": "^1.100.0",
     "@vscode/test-cli": "^0.0.12",
     "@vscode/test-electron": "^2.5.2",
-    "@opencode-ai/plugin": "^1.15.10",
     "esbuild": "^0.27.2",
     "eslint": "^9.39.2",
     "npm-run-all": "^4.1.5",
@@ -134,7 +142,8 @@
     "typescript-eslint": "^8.52.0"
   },
   "dependencies": {
-    "axios": "^1.13.2"
+    "axios": "^1.13.2",
+    "yaml": "^2.9.1"
   },
   "overrides": {
     "shell-quote": ">=1.8.4"

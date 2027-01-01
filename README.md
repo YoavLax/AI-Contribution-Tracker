@@ -2,7 +2,7 @@
 
 # AI Contribution Tracker
 
-**Automatically tag every git commit with AI usage metadata — models, tokens, prompts, and cost signals. Works with VS Code Copilot,  [GitHub Copilot CLI](https://github.com/features/copilot/cli), Claude Code & OpenCode. All local. Zero config.**
+**Automatically tag every git commit with AI usage metadata — models, tokens, prompts, and cost signals. Works with VS Code Copilot,  [GitHub Copilot CLI](https://github.com/features/copilot/cli), Claude Code, OpenCode & Hermes Agent. All local. Zero config.**
 
 [![Version](https://img.shields.io/visual-studio-marketplace/v/YoavLax.ai-contribution-tracker?style=flat-square&label=VS%20Code%20Marketplace)](https://marketplace.visualstudio.com/items?itemName=YoavLax.ai-contribution-tracker)
 [![License](https://img.shields.io/github/license/YoavLax/AI-Contribution-Tracker?style=flat-square)](LICENSE)
@@ -179,6 +179,22 @@ Impacted by AI (Agent mode: opencode/senna | Model: claude-opus-4-6 | Prompts: 2
 
 ---
 
+### 6. Hermes Agent Integration
+
+Commits made by [Hermes Agent](https://github.com/NousResearch/hermes-agent) and its sub-agents are marked automatically, with nothing to set up. Prompts, models, sub-agents and tokens come from Hermes's own database (`state.db`); message text is never read. These details need Node.js 22.13 or later. Older versions still add the marker, without details.
+
+```
+Impacted by AI (Agent mode: hermes | Model: hermes-4 | Prompts: 2 | Tokens: hermes-4: 48k in/2k out (41k cached))
+```
+
+**Optional: also mark commits you make of Hermes's work.** Run **AI Tracker: Enable Hermes Agent Hooks** from the Command Palette. It adds four hooks to Hermes's `config.yaml` and keeps a copy of the previous file as `config.yaml.ai-tracker-backup`. Hermes then asks you to approve each hook the next time you start it in a terminal; until then they do nothing. You approve a small script that runs the tracker's hook handler, which updates with the extension. **AI Tracker: Remove Hermes Agent Hooks** takes them out again.
+
+Good to know:
+- The first marked commit of a Hermes session covers everything the session did so far.
+- If Hermes runs with a separate home folder (in containers, or with `terminal.home_mode: profile`), git does not see your global hooks. Set `terminal.home_mode: real` to have its commits marked. Hermes's Docker, SSH and other remote terminals are not covered.
+- When Hermes works from your home folder, for example through a messaging app, its own commits are marked, but commits you make of its edits are not.
+- An editor or terminal that Hermes starts passes for Hermes: commits made there are marked.
+
 ## Marker Field Reference
 
 | Field | Description | Example |
@@ -205,6 +221,7 @@ Impacted by AI (Agent mode: opencode/senna | Model: claude-opus-4-6 | Prompts: 2
 - **Multi-Session Accumulation** — Multiple agent sessions before a single commit are merged and their token counts summed.
 - **Inline + Agent** — Tracks both ghost-text acceptances and full chat sessions; merges them when both occur before a commit.
 - **Global Git Hooks** — One hook covers all repositories. No per-repo initialization.
+- **Hermes Agent Support** — Marks commits made by Hermes and its sub-agents; optional hooks also cover commits you make of its work.
 - **OpenCode Support** — Standalone plugin tracks OpenCode sessions with per-model token breakdown and custom agent labels.
 - **Privacy First** — Everything runs locally. No code, prompts, or token data leaves your machine.
 
@@ -248,6 +265,8 @@ Press **F5** to launch the Extension Development Host for debugging.
 | `src/extension.ts` | Extension activation, global git hooks setup, Copilot hooks config, OTEL enablement |
 | `src/hook-handler.ts` | Standalone Node.js hook handler — session tracking, token DB query, marker formatting |
 | `src/tracker.ts` | Inline suggestion detection via deterministic command interception |
+| `src/hermes-session.ts` | Hermes Agent — session detection, and activity read from Hermes's database |
+| `src/hermes-hooks.ts`, `src/hermes-setup.ts` | Hermes Agent — optional hooks in `config.yaml`, and the commands for them |
 | `src/opencode-plugin.ts` | OpenCode plugin — session tracking, token accumulation via `message.updated`, writes to the same flag files as Copilot hooks |
 
 ---

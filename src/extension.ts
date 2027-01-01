@@ -6,6 +6,7 @@ import * as path from 'path';
 import { execFileSync, execSync } from 'child_process';
 import * as os from 'os';
 import { resolveDotGit } from './git-dir';
+import { setupHermes } from './hermes-setup';
 import { writeFileAtomic } from './hook-utils';
 import {
     BRIDGED_HOOKS, bridgedHook, bridgeTarget, commitMsgHook, hasOldBridge, PASSTHROUGH_HOOKS, passthroughHook, prepareCommitMsgHook, RUNNER_NAME, runnerScript,
@@ -48,6 +49,9 @@ export function activate(context: vscode.ExtensionContext) {
 
     // Setup OpenCode plugin (auto-install to ~/.config/opencode/plugins/)
     setupOpenCodePlugin(context);
+
+    // Hermes Agent: commands, and a one-time offer to add its hooks
+    setupHermes(context, logger);
 
     // Register cleanup command
     context.subscriptions.push(
@@ -291,7 +295,7 @@ function setupCopilotHooks(context: vscode.ExtensionContext): void {
                 '  exit 127',
                 'fi',
                 '',
-                `exec "$NODE_BIN" "${handlerPathPosix}"`,
+                `exec "$NODE_BIN" "${handlerPathPosix}" "$@"`,
             ].join('\n') + '\n';
 
             fs.writeFileSync(wrapperPath, wrapperContent);

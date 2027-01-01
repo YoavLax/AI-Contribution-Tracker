@@ -11,7 +11,7 @@
 import { execFileSync } from 'child_process';
 import * as fs from 'fs';
 import * as path from 'path';
-import { envAgent } from './agent-sessions';
+import type { CommitAgent } from './agent-sessions';
 import { extractMarkers, findMarker, insertMarker, MessageOptions, messageContent } from './commit-message';
 import { writeFileAtomic } from './hook-utils';
 
@@ -155,12 +155,12 @@ function takeShield(file: string): Shield | null {
 
 /**
  * Handle one git hook call. `collect` gathers the activity for this commit (adding to
- * that of an earlier attempt), `consume` clears it once the message carries the marker.
+ * that of an earlier attempt), `agent` names the one running this commit, `consume` clears it once the message carries the marker.
  */
 export function runGitHook<State>(
     event: GitHookEvent,
     call: { gitDir: string; msgFile: string; source?: string; cwd: string },
-    tracker: { collect: (previous: Stamp<State> | undefined) => Stamp<State> | null; consume: () => void },
+    tracker: { agent: () => CommitAgent | null; collect: (previous: Stamp<State> | undefined) => Stamp<State> | null; consume: () => void },
 ): void {
     const { gitDir, cwd, source } = call;
     const msgFile = path.resolve(cwd, call.msgFile);
@@ -211,7 +211,7 @@ export function runGitHook<State>(
 
     const content = messageContent(text, options);
     if (isGenerated(gitDir, source, content)) {
-        const agent = envAgent();
+        const agent = tracker.agent();
         if (agent) { write({ marker: `Impacted by AI (Agent mode: ${agent.agent})`, coAuthors: [], state: null }); }
         return;
     }
